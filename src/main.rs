@@ -9,6 +9,7 @@ mod git;
 mod init;
 mod notify;
 mod state;
+mod subprocess;
 #[cfg(test)]
 mod test_support;
 

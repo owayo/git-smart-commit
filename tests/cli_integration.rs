@@ -638,7 +638,7 @@ fn test_each_mode_reports_outcome_in_its_own_wording() {
     assert_eq!(git(&["rev-parse", "origin/feature"]), head_hash(&dir));
     set_auto_push(false);
 
-    // amend
+    // 直前のコミットを更新する経路を確認する。
     run(&["--amend", "--dry-run"], "")
         .success()
         .stdout(predicate::str::contains(
@@ -814,6 +814,93 @@ fn test_reword_aborts_when_head_moves_during_generation() {
             "{target}: 生成済みメッセージで別のコミットを書き換えてはいけない"
         );
     }
+}
+
+/// 初回コミットの生成中に別の端末が一部だけコミットすると、index の木は変わらない。
+#[test]
+#[cfg(unix)]
+fn test_commit_aborts_when_unborn_head_gets_a_commit() {
+    let dir = setup_git_repo();
+    let path = setup_fake_opencode_path(&dir);
+    std::fs::write(dir.path().join(".git-sc"), "providers = [\"opencode\"]\n").unwrap();
+    std::fs::write(dir.path().join("first.txt"), "first\n").unwrap();
+    std::fs::write(dir.path().join("staged.txt"), "staged\n").unwrap();
+    assert!(
+        std::process::Command::new("git")
+            .args(["add", "first.txt", "staged.txt"])
+            .current_dir(dir.path())
+            .status()
+            .unwrap()
+            .success()
+    );
+    std::fs::write(
+        dir.path().join("fake-bin/opencode"),
+        concat!(
+            "#!/bin/sh\nset -eu\n",
+            "git commit -qm 'concurrent root' -- first.txt\n",
+            "echo 'feat: generated message'\n",
+        ),
+    )
+    .unwrap();
+
+    git_sc!()
+        .args(["--quiet", "--yes"])
+        .env("PATH", path)
+        .env("HOME", dir.path())
+        .env("XDG_CONFIG_HOME", dir.path())
+        .current_dir(dir.path())
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("HEAD が移動しました"));
+
+    let log = std::process::Command::new("git")
+        .args(["log", "--format=%s"])
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert!(log.status.success());
+    assert_eq!(log.stdout, b"concurrent root\n");
+    let staged = std::process::Command::new("git")
+        .args(["diff", "--cached", "--name-only"])
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert!(staged.status.success());
+    assert_eq!(staged.stdout, b"staged.txt\n");
+}
+
+/// 件名が空のコミットで位置がずれても、対象より前の件名をプロンプトに含める。
+#[test]
+#[cfg(unix)]
+fn test_reword_gets_earlier_subject_when_newer_subject_is_empty() {
+    let dir = setup_git_repo_with_commit();
+    let path = setup_fake_opencode_path(&dir);
+    std::fs::write(dir.path().join(".git-sc"), "providers = [\"opencode\"]\n").unwrap();
+    commit_change(&dir, "second\n", "subject to rewrite");
+    assert!(
+        std::process::Command::new("git")
+            .args([
+                "commit",
+                "--allow-empty",
+                "--allow-empty-message",
+                "-qm",
+                ""
+            ])
+            .current_dir(dir.path())
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    git_sc!()
+        .args(["--reword", "HEAD~1", "--dry-run", "--debug"])
+        .env("PATH", path)
+        .env("HOME", dir.path())
+        .env("XDG_CONFIG_HOME", dir.path())
+        .current_dir(dir.path())
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("initial commit"));
 }
 
 /// HEAD が同じでもタグは動くため、対象は生成前にコミット ID へ固定する。

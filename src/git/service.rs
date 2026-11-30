@@ -1126,46 +1126,44 @@ impl GitService {
 
     /// 直近のコミットメッセージを取得
     pub fn get_recent_commits(&self, count: usize) -> Result<Vec<String>, AppError> {
-        // 空リポジトリでは `git log` のエラーメッセージがロケール依存になるため、
-        // 先に HEAD コミットの有無を機械的に判定してから `git log` を呼び出す。
-        if !self.has_head_commit()? {
+        let Some(head) = self.head_snapshot()? else {
             return Ok(Vec::new());
-        }
+        };
+        self.get_recent_commits_from(&head, count, 0)
+    }
 
-        let output = Command::new("git")
-            .args([
-                "log",
-                "--no-show-signature",
-                "--format=%s",
-                "-n",
-                &count.to_string(),
-            ])
-            .current_dir(&self.repo_path)
-            .output()
-            .map_err(|e| AppError::GitError(e.to_string()))?;
+    /// 対象コミットより前の履歴から、フォーマットの参考になる件名を取得する。
+    pub fn get_recent_commits_before(
+        &self,
+        commit: &str,
+        count: usize,
+    ) -> Result<Vec<String>, AppError> {
+        // 件名が空でも Git 側では 1 件として数える。対象がルートでも空の一覧が返る。
+        self.get_recent_commits_from(commit, count, 1)
+    }
 
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-            let msg = if stderr.is_empty() {
-                let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-                if stdout.is_empty() {
-                    format!("exit code: {}", output.status)
-                } else {
-                    stdout
-                }
-            } else {
-                stderr
-            };
-            return Err(AppError::GitError(msg));
-        }
-
-        let commits: Vec<String> = String::from_utf8_lossy(&output.stdout)
+    fn get_recent_commits_from(
+        &self,
+        commit: &str,
+        count: usize,
+        skip: usize,
+    ) -> Result<Vec<String>, AppError> {
+        let output = self.run_git_raw(&[
+            "log",
+            "--no-show-signature",
+            "--format=%s",
+            "-n",
+            &count.to_string(),
+            &format!("--skip={skip}"),
+            "--end-of-options",
+            commit,
+            "--",
+        ])?;
+        Ok(output
             .lines()
             .filter(|s| !s.is_empty())
             .map(String::from)
-            .collect();
-
-        Ok(commits)
+            .collect())
     }
 
     /// 全ての変更をステージング
@@ -1372,13 +1370,6 @@ impl GitService {
         self.apply_all_filters(&raw)
     }
 
-    /// 現在のHEADのコミットハッシュを取得する
-    ///
-    /// squash の `reset --soft` 前に復旧先として控えるために使う。
-    pub fn get_head_hash(&self) -> Result<String, AppError> {
-        self.run_git(&["rev-parse", "HEAD"])
-    }
-
     /// 履歴が動いていないかを比べるための HEAD スナップショット
     ///
     /// `write_tree()` による index の突き合わせは「ステージ内容が変わったか」しか見ない。
@@ -1388,9 +1379,29 @@ impl GitService {
     /// (実機で再現)。amend も同様に、旧コミットを説明したメッセージで別コミットを
     /// 書き換えてしまう。
     ///
-    /// HEAD が無いリポジトリ(初回コミット前)では `None` を返し、比較を成立させる。
-    pub fn head_snapshot(&self) -> Option<String> {
-        self.run_git(&["rev-parse", "HEAD"]).ok()
+    /// 初回コミット前は `None` を返す。生成中に初回コミットが作られた場合も、
+    /// `None` と `Some` の違いで検出する。終了コードで判定するためロケールに依存しない。
+    pub fn head_snapshot(&self) -> Result<Option<String>, AppError> {
+        let output = Command::new("git")
+            .args(["rev-parse", "--verify", "--quiet", "HEAD^{commit}"])
+            .current_dir(&self.repo_path)
+            .output()
+            .map_err(|e| AppError::GitError(e.to_string()))?;
+
+        match output.status.code() {
+            Some(0) => Ok(Some(
+                String::from_utf8_lossy(&output.stdout).trim().to_owned(),
+            )),
+            Some(1) => Ok(None),
+            _ => {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                if stderr.trim().is_empty() {
+                    Err(AppError::GitError(format!("exit code: {}", output.status)))
+                } else {
+                    Err(AppError::GitError(stderr.trim().to_owned()))
+                }
+            }
+        }
     }
 
     /// 現在の index を表す tree ハッシュを取得する
@@ -1510,34 +1521,6 @@ impl GitService {
                 .map(|path| self.repo_path.join(path).exists())
                 .unwrap_or(false)
         })
-    }
-
-    /// HEAD が有効なコミットを指しているか確認
-    fn has_head_commit(&self) -> Result<bool, AppError> {
-        let output = Command::new("git")
-            .args(["rev-parse", "--verify", "--quiet", "HEAD^{commit}"])
-            .current_dir(&self.repo_path)
-            .output()
-            .map_err(|e| AppError::GitError(e.to_string()))?;
-
-        match output.status.code() {
-            Some(0) => Ok(true),
-            Some(1) => Ok(false),
-            _ => {
-                let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-                let msg = if stderr.is_empty() {
-                    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-                    if stdout.is_empty() {
-                        format!("exit code: {}", output.status)
-                    } else {
-                        stdout
-                    }
-                } else {
-                    stderr
-                };
-                Err(AppError::GitError(msg))
-            }
-        }
     }
 
     /// 指定されたコミットハッシュの差分を取得
@@ -1661,14 +1644,6 @@ impl GitService {
 
         // count はそのコミットより新しい（first-parent 経路上の）コミット数なので、+1で位置になる
         Ok(count + 1)
-    }
-
-    /// 指定されたコミットハッシュからHEADまでにマージコミットが含まれているかチェック
-    pub fn has_merge_commits_in_range_by_hash(&self, hash: &str) -> Result<bool, AppError> {
-        // 対象コミット自身がマージコミットの場合も拒否対象に含める必要があるため、
-        // ハッシュ指定を HEAD からの位置に変換し、既存の位置ベース判定を再利用する。
-        let n = self.get_commit_position_by_hash(hash)?;
-        self.has_merge_commits_in_range(n)
     }
 
     /// 指定されたコミットハッシュのメッセージを変更（rebase使用）
@@ -5817,11 +5792,8 @@ Binary files /dev/null and b/script.bin differ"#;
             repo_path: repo.to_path_buf(),
         };
 
-        assert!(
-            service
-                .has_merge_commits_in_range_by_hash(&merge_hash)
-                .unwrap()
-        );
+        let position = service.get_commit_position_by_hash(&merge_hash).unwrap();
+        assert!(service.has_merge_commits_in_range(position).unwrap());
     }
 
     /// マージを含む履歴を構築し、(一時ディレクトリ, C0=最古, C1=マージ下の first-parent 祖先) を返す。

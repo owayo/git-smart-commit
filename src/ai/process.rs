@@ -5,16 +5,74 @@
 //! プロバイダー出力の検証・エラー抽出を担当する。並行設計の不変条件は
 //! `run_process_with_timeout` のコメントを参照。
 
+use std::borrow::Cow;
 use std::fs;
-use std::io::Write;
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::process::{Child, ExitStatus};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
 use colored::Colorize;
 
 use crate::error::AppError;
+use crate::subprocess::wait_for_process;
 
 use super::prompt::CleanedResponse;
 use super::service::{AiProvider, AiService, CapturedOutput};
+
+/// EOF を待たずに期限までに読めたデータを取り出せるよう、行を共有バッファに蓄積する。
+/// バッファが回収されたら、次の読み取りでスレッドを終了する。
+fn read_output(
+    pipe: Option<impl Read>,
+    captured: Arc<Mutex<Option<String>>>,
+    allow_invalid_utf8: bool,
+    debug_line: impl Fn(&str),
+) -> io::Result<()> {
+    let Some(pipe) = pipe else {
+        return Ok(());
+    };
+    let mut reader = BufReader::new(pipe);
+    let mut line = Vec::new();
+    while reader.read_until(b'\n', &mut line)? > 0 {
+        // 標準エラーが非 UTF-8 でも後続の診断を読む。標準出力のデコード失敗は
+        // 不完全なコミットメッセージを採用しないため、呼び出し元に伝える。
+        let decoded = if allow_invalid_utf8 {
+            String::from_utf8_lossy(&line)
+        } else {
+            Cow::Borrowed(
+                std::str::from_utf8(&line)
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?,
+            )
+        };
+        let text = decoded
+            .strip_suffix("\r\n")
+            .or_else(|| decoded.strip_suffix('\n'))
+            .or_else(|| {
+                allow_invalid_utf8
+                    .then(|| decoded.strip_suffix('\r'))
+                    .flatten()
+            })
+            .unwrap_or(&decoded);
+        {
+            let mut captured = captured.lock().unwrap();
+            let Some(buffer) = captured.as_mut() else {
+                break;
+            };
+            buffer.push_str(text);
+            buffer.push('\n');
+        }
+        debug_line(text);
+        line.clear();
+    }
+    Ok(())
+}
+
+fn join_io_thread(handle: JoinHandle<io::Result<()>>) -> io::Result<()> {
+    handle
+        .join()
+        .unwrap_or_else(|_| Err(io::Error::other("I/O worker panicked")))
+}
 
 /// 一時ファイルの RAII ガード。Drop 時に自動でクリーンアップする。
 ///
@@ -150,7 +208,7 @@ impl AiService {
         let stdin_pipe = child.stdin.take();
         let stdin_thread = if uses_stdin {
             let prompt_bytes = prompt.as_bytes().to_vec();
-            Some(std::thread::spawn(move || -> std::io::Result<()> {
+            Some(thread::spawn(move || -> io::Result<()> {
                 if let Some(mut stdin) = stdin_pipe {
                     // 書き込み結果は join 後に検査する。子が先に終了して EPIPE になった
                     // 場合は Err を返し、不完全なプロンプトを成功扱いしないよう呼び出し側で扱う。
@@ -166,112 +224,33 @@ impl AiService {
             None
         };
 
-        // stdout 読み取りスレッド（デバッグ時はリアルタイム表示）
-        //
-        // 読み取りエラー(不正な UTF-8 や I/O エラー)は捨てずに持ち帰る。
-        // `lines()` はエラーが出た時点で打ち切られるため、握りつぶすと
-        // 「そこまでに読めた分」が完全な応答に見えてしまい、途中で切れた
-        // 出力がそのままコミットメッセージとして採用される。
-        let stdout_thread = std::thread::spawn(move || {
-            use std::io::BufRead;
-            let mut buf = String::new();
-            let mut read_error: Option<std::io::Error> = None;
-            if let Some(pipe) = stdout_pipe {
-                let reader = std::io::BufReader::new(pipe);
-                for line in reader.lines() {
-                    match line {
-                        Ok(line) => {
-                            if is_debug {
-                                Self::emit_debug_line(silent, &format!("  {}", line));
-                            }
-                            buf.push_str(&line);
-                            buf.push('\n');
-                        }
-                        Err(e) => {
-                            read_error = Some(e);
-                            break;
-                        }
-                    }
+        let stdout_buffer = Arc::new(Mutex::new(Some(String::new())));
+        let stderr_buffer = Arc::new(Mutex::new(Some(String::new())));
+        let stdout_capture = Arc::clone(&stdout_buffer);
+        let stderr_capture = Arc::clone(&stderr_buffer);
+        let stdout_thread = thread::spawn(move || {
+            read_output(stdout_pipe, stdout_capture, false, |line| {
+                if is_debug {
+                    Self::emit_debug_line(silent, &format!("  {line}"));
                 }
-            }
-            (buf, read_error)
+            })
+        });
+        let stderr_thread = thread::spawn(move || {
+            read_output(stderr_pipe, stderr_capture, true, |line| {
+                if is_debug {
+                    Self::emit_debug_line(silent, &format!("  {}", line.red()));
+                }
+            })
         });
 
-        // stderr 読み取りスレッド（デバッグ時はリアルタイム表示）
-        let stderr_thread = std::thread::spawn(move || {
-            use std::io::BufRead;
-            let mut buf = String::new();
-            let mut read_error: Option<std::io::Error> = None;
-            if let Some(pipe) = stderr_pipe {
-                let mut reader = std::io::BufReader::new(pipe);
-                let mut line = Vec::new();
-                loop {
-                    line.clear();
-                    match reader.read_until(b'\n', &mut line) {
-                        Ok(0) => break,
-                        Ok(_) => {
-                            // 非 UTF-8 の診断行があっても、後続の error: 行まで読み進める。
-                            let decoded = String::from_utf8_lossy(&line);
-                            let without_newline = decoded.strip_suffix('\n').unwrap_or(&decoded);
-                            let text = without_newline
-                                .strip_suffix('\r')
-                                .unwrap_or(without_newline);
-                            if is_debug {
-                                Self::emit_debug_line(silent, &format!("  {}", text.red()));
-                            }
-                            buf.push_str(text);
-                            buf.push('\n');
-                        }
-                        Err(e) => {
-                            read_error = Some(e);
-                            break;
-                        }
-                    }
-                }
-            }
-            (buf, read_error)
-        });
-
-        // タイムアウト付きでプロセス完了を待機
-        // ループからは Result を返してエラー経路でも必ずスレッドを join し、
-        // 取り残された読み取りスレッドが残らないようにする
-        let timeout = std::time::Duration::from_secs(self.timeout_seconds);
-        let start = std::time::Instant::now();
-        let wait_result: Result<ExitStatus, AppError> = loop {
-            match child.try_wait() {
-                Ok(Some(status)) => break Ok(status),
-                Ok(None) => {
-                    if start.elapsed() > timeout {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        break Err(AppError::AiProviderError(format!(
-                            "{} timed out after {} seconds",
-                            provider.name(),
-                            self.timeout_seconds
-                        )));
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(100));
-                }
-                Err(e) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break Err(AppError::AiProviderError(format!(
-                        "Failed to wait for process: {}",
-                        e
-                    )));
-                }
-            }
-        };
-
-        // ループから抜けた時点で子プロセスは終了済みなので、パイプ読み取りスレッドも
-        // EOF を受けて必ず終了する。タイムアウト/エラー経路でも join してから抜ける。
-        // stdin 書き込みスレッドも、子プロセスの終了に伴う EOF/EPIPE で必ず完了するため join する。
-        let stdin_write_result: std::io::Result<()> = match stdin_thread {
-            Some(handle) => handle.join().unwrap_or(Ok(())),
-            None => Ok(()),
-        };
-        let (stdout_str, stdout_read_error) = stdout_thread.join().unwrap_or_default();
-        let (stderr_str, stderr_read_error) = stderr_thread.join().unwrap_or_default();
+        let wait_result =
+            wait_for_process(child, Duration::from_secs(self.timeout_seconds), || {
+                stdin_thread.as_ref().is_none_or(JoinHandle::is_finished)
+                    && stdout_thread.is_finished()
+                    && stderr_thread.is_finished()
+            });
+        let stdout_str = stdout_buffer.lock().unwrap().take().unwrap_or_default();
+        let stderr_str = stderr_buffer.lock().unwrap().take().unwrap_or_default();
 
         // 以降にはタイムアウト・stdin 書き込み失敗・stdout/stderr 読み取り失敗の
         // エラー経路がある。ここまでに読めた出力は手元にあるので、`Err` で抜ける前に
@@ -282,7 +261,19 @@ impl AiService {
             captured.stderr = stderr_str.clone();
         }
 
-        let exit_status = wait_result?;
+        let exit_status = wait_result
+            .map_err(|e| AppError::AiProviderError(format!("Failed to wait for process: {e}")))?
+            .ok_or_else(|| {
+                AppError::AiProviderError(format!(
+                    "{} timed out after {} seconds",
+                    provider.name(),
+                    self.timeout_seconds
+                ))
+            })?;
+        // 期限内に完了したスレッドだけを join する。期限切れ時は回収済みの出力で返す。
+        let stdin_write_result = stdin_thread.map_or(Ok(()), join_io_thread);
+        let stdout_read_result = join_io_thread(stdout_thread);
+        let stderr_read_result = join_io_thread(stderr_thread);
 
         // stdin への書き込みが失敗したにもかかわらず子が成功扱い(exit 0)で終了した場合、
         // プロンプトが途中までしか渡っていない可能性が高い。不完全なプロンプトで生成された
@@ -307,7 +298,7 @@ impl AiService {
         // 採用するメッセージ自体は無傷なので、ここで失敗させると正常な応答まで捨てることになる。
         if exit_status.success()
             && !matches!(provider, AiProvider::Codex)
-            && let Some(e) = stdout_read_error
+            && let Err(e) = stdout_read_result
         {
             return Err(AppError::AiProviderError(format!(
                 "Failed to read {} stdout: {}",
@@ -319,7 +310,7 @@ impl AiService {
         // stderr の読み取りが途中で失敗した場合、後続のエラー行を見落とすため
         // 応答を採用しない。非 UTF-8 バイト自体は上で置換して読み続ける。
         if exit_status.success()
-            && let Some(e) = stderr_read_error
+            && let Err(e) = stderr_read_result
         {
             return Err(AppError::AiProviderError(format!(
                 "Failed to read {} stderr: {}",

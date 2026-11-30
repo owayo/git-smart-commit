@@ -90,7 +90,7 @@ provider_timeout_seconds = 60
 | `codex_reasoning_effort` | Codex `-c model_reasoning_effort` value (`low`, `medium`, `high`, `xhigh`, or `""` to omit) | `"low"` |
 | `models.*` | Model for each provider | See config |
 | `provider_cooldown_minutes` | Failed provider cooldown; extremely large values are treated as effectively indefinite | `60` |
-| `provider_timeout_seconds` | Provider call timeout | `60` |
+| `provider_timeout_seconds` | Deadline per provider call, including transfer of the prompt and response | `60` |
 | `prefix_rules` | URL-based prefix format | `[]` |
 | `prefix_scripts` | External prefix scripts | `[]` |
 | `ai_usage` | Residual quota gate via the `ai-usage` CLI (see "Residual Quota Gate") | disabled |
@@ -134,6 +134,8 @@ Per-step fields:
 **Account switching (recommended: `env`).** Codex and Claude Code pick their account/credentials from `CODEX_HOME` / `CLAUDE_CONFIG_DIR`. Setting these per step via `env` lets you fall back across accounts, each with its own quota. git-sc applies them with an explicit `Command::env()` override, so the launched CLI is **not** affected by whatever `CODEX_HOME` / `CLAUDE_CONFIG_DIR` happens to be exported in the shell that runs git-sc. A wrapper script via `command` works too, but `env` is preferred because it is explicit and its keys are shown in `--debug`; values are hidden because they may contain credentials. The AI prompt is still shown in full and can contain the staged diff.
 
 **Independent cooldown.** The cooldown key includes provider + model + env (+ command, or an explicit `name`), so each step is demoted independently: if `codex` on account 1 hits a rate limit, `codex` on account 2 — and `antigravity` on a different model — stay available.
+
+Concurrent runs preserve each other’s cooldown records in the shared state file.
 
 ## prefix_type Values
 

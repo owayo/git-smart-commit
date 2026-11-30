@@ -1,7 +1,7 @@
 use std::collections::HashMap;
-use std::fs;
-use std::io::Write;
-use std::path::PathBuf;
+use std::fs::{self, OpenOptions};
+use std::io::{ErrorKind, Write};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -79,14 +79,15 @@ impl State {
     /// 「provider のみステップ」の複合キーへ移行する。旧 `gemini`/`apple-ai` キーは
     /// `canonical_provider_key` 経由で `antigravity`/`apple-intelligence` のキーへ合流する。
     pub fn load() -> Result<Self, AppError> {
-        let path = Self::state_path()?;
+        Self::load_from_path(&Self::state_path()?)
+    }
 
-        if !path.exists() {
-            return Ok(State::default());
-        }
-
-        let content = fs::read_to_string(&path)
-            .map_err(|e| AppError::ConfigError(format!("Failed to read state: {}", e)))?;
+    fn load_from_path(path: &Path) -> Result<Self, AppError> {
+        let content = match fs::read_to_string(path) {
+            Ok(content) => content,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(State::default()),
+            Err(e) => return Err(AppError::ConfigError(format!("Failed to read state: {e}"))),
+        };
 
         let disk: StateOnDisk = toml::from_str(&content)
             .map_err(|e| AppError::ConfigError(format!("Failed to parse state: {}", e)))?;
@@ -112,14 +113,37 @@ impl State {
         Ok(State { failures })
     }
 
-    /// 状態をファイルに保存
-    pub fn save(&self) -> Result<(), AppError> {
-        let path = Self::state_path()?;
-        self.save_to_path(&path)
+    /// 他の実行の失敗記録を残したまま、今回の失敗を状態ファイルに反映する。
+    pub fn persist_failure(step: &ProviderStep) -> Result<(), AppError> {
+        Self::persist_failure_at(&Self::state_path()?, step)
     }
 
-    /// 任意のパスへ状態を保存（テストおよび `save` の内部実装）
-    pub(crate) fn save_to_path(&self, path: &std::path::Path) -> Result<(), AppError> {
+    fn persist_failure_at(path: &Path, step: &ProviderStep) -> Result<(), AppError> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|e| {
+                AppError::ConfigError(format!("Failed to create state directory: {e}"))
+            })?;
+        }
+        // 状態ファイルは rename で入れ替わるため、別の固定ファイルで読み込みから保存までを直列化する。
+        // ロックファイルは削除せず、待機中のプロセスも同じファイルを使えるようにする。
+        let lock = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path.with_extension("lock"))
+            .map_err(|e| AppError::ConfigError(format!("Failed to open state lock: {e}")))?;
+        lock.lock()
+            .map_err(|e| AppError::ConfigError(format!("Failed to lock state: {e}")))?;
+
+        let mut state = Self::load_from_path(path)?;
+        state.record_failure(step);
+        // 状態はリポジトリ間で共有するため、各リポジトリのクールダウン時間で掃除しない。
+        state.prune_after_failure();
+        state.save_to_path(path)
+    }
+
+    /// 完成した状態を原子的に公開する。
+    fn save_to_path(&self, path: &Path) -> Result<(), AppError> {
         // ディレクトリが存在しない場合は作成
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).map_err(|e| {
@@ -918,6 +942,31 @@ mod tests {
         assert!(has_failure(&parsed, "codex"));
         // 新形式 State は failures(Vec) のみを読むので、旧 provider_failures の "old" は載らない
         assert!(!has_failure(&parsed, "old"));
+    }
+
+    #[test]
+    fn test_persist_failure_keeps_all_concurrent_records() {
+        const WRITERS: usize = 8;
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("state.toml");
+        let start = std::sync::Barrier::new(WRITERS);
+        std::thread::scope(|scope| {
+            for i in 0..WRITERS {
+                let target = &target;
+                let start = &start;
+                scope.spawn(move || {
+                    let provider = format!("provider-{i}");
+                    start.wait();
+                    State::persist_failure_at(target, &step(&provider)).unwrap();
+                });
+            }
+        });
+
+        let saved = State::load_from_path(&target).unwrap();
+        assert_eq!(saved.failures.len(), WRITERS);
+        for i in 0..WRITERS {
+            assert!(has_failure(&saved, &format!("provider-{i}")));
+        }
     }
 
     #[test]

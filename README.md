@@ -155,8 +155,9 @@ When you run it from a script or a hook:
 - `--quiet` suppresses progress output but keeps errors. Combined with `--generate-for`, stdout carries only the generated message, so it is safe to pipe.
 - `--debug` shows the AI prompt and provider command. Provider `env` keys are shown, but their values are hidden because they may contain credentials. The prompt can still contain the staged diff.
 - All debug output, including provider diagnostics, goes to stdout; with `--generate-for`, it goes to stderr. `--quiet` does not change that destination.
+- A normal commit stops if `HEAD` changes while the message is generated or confirmed. This includes an initial commit created in another terminal.
 - `--amend`, `--squash`, and `--reword` rewrite history, and they stop rather than guess when the repository changes under them (a rebase in progress, or `HEAD` moving while the message is generated). `--amend` and `--reword` also refuse to rewrite the boundary commit of a shallow clone, because that would drop its parent and cut the history.
-- `--reword` resolves relative refs and tags before generation, so a tag moving during generation cannot redirect the rewrite to another commit.
+- `--reword` resolves relative refs and tags before generation, so a tag moving during generation cannot redirect the rewrite. Automatic format detection uses up to five commits immediately preceding the target.
 - `--reword` preserves other branch tips, including when `rebase.updateRefs = true` is configured. Other commits' messages remain byte-for-byte unchanged, regardless of `commit.cleanup`.
 - Generated messages keep lines beginning with `#`, including ticket prefixes such as `#123`, even when `commit.cleanup = strip` is configured.
 

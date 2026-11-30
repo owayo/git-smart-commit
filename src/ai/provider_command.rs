@@ -245,8 +245,7 @@ impl AiService {
                 true
             }
             AiProvider::Opencode => {
-                // opencode run "message" [-m "provider:model"] -f <temp_file>
-                // プロンプトは一時ファイル経由で渡す（ファイル内に全指示を含む）
+                // `opencode run` の `-f` で、すべての指示を書いた一時ファイルを渡す。
                 if let Some(tf) = temp_file {
                     // Windows: バックスラッシュをフォワードスラッシュに正規化
                     // cmd /C 経由やCLIツール間でのパス受け渡しの互換性対策
@@ -267,9 +266,6 @@ impl AiService {
                 false
             }
             AiProvider::Grok => {
-                // grok --output-format plain --sandbox read-only --no-plan --no-memory
-                //   --disable-web-search --max-turns 1 --verbatim [-m <model>] --prompt-file <temp_file>
-                //
                 // grok は subagent / plan mode / cross-session memory / web search / tool 実行
                 // など副作用機能をデフォルトで持つ TUI エージェント CLI。commit
                 // メッセージ生成は 1 ターンの純粋関数として扱いたいので:

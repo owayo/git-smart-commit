@@ -528,14 +528,8 @@ impl AiService {
 
     /// ステップの失敗を記録
     fn record_provider_failure(&self, step: &ProviderStep) {
-        if let Ok(mut state) = State::load() {
-            state.record_failure(step);
-            // 件数の上限だけで掃除する。状態ファイルは全リポジトリ共有なので、
-            // このリポジトリのクールダウンを基準に他のリポジトリの記録を消してはいけない
-            state.prune_after_failure();
-            // 保存（エラーは無視）
-            let _ = state.save();
-        }
+        // クールダウンの保存が失敗しても、次のプロバイダーへ進む。
+        let _ = State::persist_failure(step);
     }
 
     /// 言語設定を上書き
@@ -3749,7 +3743,7 @@ mod tests {
     fn test_run_process_with_timeout_kills_timed_out_process() {
         let mut child = Command::new("sh")
             .arg("-c")
-            .arg("sleep 2")
+            .arg("exec sleep 2")
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
@@ -3807,7 +3801,7 @@ mod tests {
         // 子: stdin を読まず、出力もせず、長時間 sleep する
         let mut child = Command::new("sh")
             .arg("-c")
-            .arg("sleep 30")
+            .arg("exec sleep 30")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -3884,7 +3878,7 @@ mod tests {
         // 子: 先に 1 行出力してから、タイムアウトより長く生き続ける
         let mut child = Command::new("sh")
             .arg("-c")
-            .arg("printf 'partial answer\\n'; printf 'warming up\\n' >&2; sleep 30")
+            .arg("printf 'partial answer\\n'; printf 'warming up\\n' >&2; exec sleep 30")
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
@@ -3911,6 +3905,39 @@ mod tests {
             captured.stderr, "warming up\n",
             "タイムアウト経路で stderr が記録されていない"
         );
+    }
+
+    /// 子が正常終了しても、そのバックグラウンド処理がパイプを保持すれば期限切れになる。
+    #[cfg(unix)]
+    #[test]
+    fn test_run_process_with_timeout_when_another_process_holds_output_open() {
+        let mut child = Command::new("sh")
+            .arg("-c")
+            .arg("printf 'partial answer\\n'; printf 'warming up\\n' >&2; sleep 8 & exit 0")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut service = AiService::new();
+        service.timeout_seconds = 1;
+        let mut captured = CapturedOutput::default();
+        let start = std::time::Instant::now();
+
+        let error = service
+            .run_process_with_timeout(
+                &mut child,
+                &AiProvider::Codex,
+                false,
+                "",
+                Some(&mut captured),
+            )
+            .unwrap_err();
+
+        assert!(error.to_string().contains("timed out"));
+        assert!(start.elapsed() < std::time::Duration::from_secs(6));
+        assert_eq!(captured.stdout, "partial answer\n");
+        assert_eq!(captured.stderr, "warming up\n");
+        assert!(child.try_wait().unwrap().unwrap().success());
     }
 
     /// stdin 書き込み失敗で Err を返す経路でも、読めた出力を `CapturedOutput` に残す。

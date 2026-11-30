@@ -929,7 +929,7 @@ impl App {
         // index だけでなく HEAD も控える。index の tree が同じでも、生成中や確認待ちの
         // 間に `git reset --soft HEAD~1` が走ると、コミットに入る差分は HEAD 側が動いた
         // 分だけ広がる(index は不変なので tree 比較では捕まらない)。
-        let head_before_generate = self.git.head_snapshot();
+        let head_before_generate = self.git.head_snapshot()?;
 
         // ステージ済みのdiffを取得
         let staged_diff = self.git.get_staged_diff()?;
@@ -1016,7 +1016,7 @@ impl App {
                     "コミットメッセージの生成中にステージ内容が変化しました。生成済みメッセージは変更後の内容を反映していないため中止します。再実行してください".to_string(),
                 ));
             }
-            if head_before_generate.is_some() && self.git.head_snapshot() != head_before_generate {
+            if self.git.head_snapshot()? != head_before_generate {
                 return Err(AppError::InvalidArgument(
                     "コミットメッセージの生成中に HEAD が移動しました。生成済みメッセージは現在の履歴を反映していないため中止します。再実行してください".to_string(),
                 ));
@@ -1050,7 +1050,7 @@ impl App {
         // 差分を読む「前」の HEAD を控える。amend が書き換えるのは HEAD そのものなので、
         // 生成中に別の端末がコミットすると、旧コミットを説明したメッセージで
         // 別のコミットを書き換えてしまう(新しいコミットの元メッセージは失われる)。
-        let head_before_generate = self.git.head_snapshot();
+        let head_before_generate = self.git.head_snapshot()?;
 
         // 直前のコミットのdiffを取得
         let diff = self.git.get_last_commit_diff()?;
@@ -1106,7 +1106,7 @@ impl App {
         if cli.auto_confirm || self.confirm_amend()? {
             // 書き換え直前に HEAD を取り直す。生成中に別プロセスがコミットしていると、
             // 生成済みメッセージが説明していないコミットを書き換えることになる。
-            if head_before_generate.is_some() && self.git.head_snapshot() != head_before_generate {
+            if self.git.head_snapshot()? != head_before_generate {
                 return Err(AppError::InvalidArgument(
                     "メッセージ生成中に HEAD が移動しました。生成済みメッセージは現在の HEAD を反映していないため中止します。再実行してください"
                         .to_string(),
@@ -1167,6 +1167,12 @@ impl App {
             );
         }
 
+        // 差分とコミット数を調べる前に、書き換え元と復旧先の HEAD を控える。
+        let original_head = self
+            .git
+            .head_snapshot()?
+            .ok_or(AppError::NoCommitsToSquash)?;
+
         // merge-baseを取得
         let merge_base = self.git.get_merge_base(base_branch, "HEAD")?;
 
@@ -1186,11 +1192,6 @@ impl App {
                     .to_string(),
             ));
         }
-
-        // 差分を読む「前」の HEAD を控える。squash が畳むのは index ではなく履歴なので、
-        // 生成中に別の端末が `git commit` すると、AI が見ていない後発コミットまで
-        // squash 対象に入ってしまう(staged 変更のガードは index しか見ないため素通りする)。
-        let head_before_generate = self.git.head_snapshot();
 
         // ベースからの差分を取得
         let diff = self.git.get_diff_from_base(&merge_base)?;
@@ -1242,7 +1243,7 @@ impl App {
 
             // 履歴側も同様に取り直す。生成中に別プロセスがコミットしていると、
             // 生成済みメッセージが説明していないコミットまで畳んでしまう。
-            if head_before_generate.is_some() && self.git.head_snapshot() != head_before_generate {
+            if self.git.head_snapshot()?.as_deref() != Some(original_head.as_str()) {
                 return Err(AppError::InvalidArgument(
                     "メッセージ生成中に HEAD が移動しました。生成済みメッセージは現在の履歴を反映していないため中止します。再実行してください"
                         .to_string(),
@@ -1254,7 +1255,6 @@ impl App {
             // reset 前の HEAD を控えておき、失敗時はブランチを元の位置へ復旧してから
             // エラーを返す(reset --soft は index/worktree に触れないため、復旧で実行前の
             // 状態に完全に戻る)。復旧しないと元のコミット列が reflog にしか残らない。
-            let original_head = self.git.get_head_hash()?;
             self.git.soft_reset_to(&merge_base)?;
             if let Err(commit_err) = self.git.commit(&message) {
                 if let Err(recover_err) = self.git.soft_reset_to(&original_head) {
@@ -1342,7 +1342,7 @@ impl App {
 
         // 生成・確認の前に対象を固定する。HEAD の移動だけでなく、タグやブランチの
         // 参照先だけが動いても、AI が見たコミットと書き換えるコミットを一致させる。
-        let head_before_generate = self.git.head_snapshot();
+        let head_before_generate = self.git.head_snapshot()?;
         let hash = self.git.resolve_reword_target(target)?;
 
         // 短いハッシュを取得して表示用に使用（文字境界に対応するため chars ベースで切り出す）
@@ -1360,13 +1360,11 @@ impl App {
             );
         }
 
-        // マージコミットが含まれていないか確認
-        if self.git.has_merge_commits_in_range_by_hash(&hash)? {
+        // 位置はマージ判定と書き換え後の対象の特定に使う。
+        let n = self.git.get_commit_position_by_hash(&hash)?;
+        if self.git.has_merge_commits_in_range(n)? {
             return Err(AppError::HasMergeCommits);
         }
-
-        // ハッシュの位置を取得（recent_commits のスキップ用）
-        let n = self.git.get_commit_position_by_hash(&hash)?;
 
         // 対象コミットのdiffを取得
         let diff = self.git.get_commit_diff_by_hash(&hash)?;
@@ -1384,9 +1382,8 @@ impl App {
         // プレフィックスモードを判定
         let prefix_mode = self.get_prefix_mode(cli.quiet);
 
-        // フォーマット検出用に直近のコミットを取得（対象コミットより新しいものを除く）
-        let recent_commits = self.git.get_recent_commits(5 + n)?;
-        let recent_commits: Vec<String> = recent_commits.into_iter().skip(n).collect();
+        // 書き換え対象より前のコミットからフォーマットを検出する。
+        let recent_commits = self.git.get_recent_commits_before(&hash, 5)?;
 
         // Autoモードの場合のみ参照用に直近のコミットを表示
         if matches!(prefix_mode, PrefixMode::Auto) {
@@ -1427,7 +1424,7 @@ impl App {
 
         // 確認してreword実行
         if cli.auto_confirm || self.confirm_reword(short_hash)? {
-            if head_before_generate.is_some() && self.git.head_snapshot() != head_before_generate {
+            if self.git.head_snapshot()? != head_before_generate {
                 return Err(AppError::InvalidArgument(
                     "メッセージ生成中に HEAD が移動しました。生成済みメッセージは現在の履歴を反映していないため中止します。再実行してください"
                         .to_string(),

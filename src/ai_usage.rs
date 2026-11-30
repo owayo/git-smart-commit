@@ -25,15 +25,16 @@
 //! - window: `nearest` は weekly / five_hour のうち **使用率が高い方** を採用する。
 //!   安全側判定(閾値超過を早く検出)を優先する。
 
-use std::io::{BufReader, Read};
+use std::io::Read;
 use std::process::{Command, Stdio};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use serde::Deserialize;
 
 use crate::config::{AiUsageConfig, AiUsageWindow, ProviderStep, canonical_provider_key};
 use crate::error::AppError;
+use crate::subprocess::wait_for_process;
 
 /// ai-usage --json のトップレベル出力(必要なフィールドのみ抜粋)。
 #[derive(Debug, Deserialize)]
@@ -340,58 +341,34 @@ fn run_command_with_timeout(command: &[String], timeout_secs: u64) -> Result<Vec
         .spawn()
         .map_err(|e| AppError::AiUsageError(format!("failed to spawn ai-usage: {e}")))?;
 
-    let stdout = child
+    let mut stdout = child
         .stdout
         .take()
         .ok_or_else(|| AppError::AiUsageError("ai-usage stdout unavailable".into()))?;
-    let stderr = child
+    let mut stderr = child
         .stderr
         .take()
         .ok_or_else(|| AppError::AiUsageError("ai-usage stderr unavailable".into()))?;
 
     let stdout_handle = thread::spawn(move || {
         let mut buf = Vec::new();
-        let _ = BufReader::new(stdout).read_to_end(&mut buf);
-        buf
+        stdout.read_to_end(&mut buf).map(|_| buf)
     });
     let stderr_handle = thread::spawn(move || {
         let mut buf = Vec::new();
-        let _ = BufReader::new(stderr).read_to_end(&mut buf);
-        buf
+        stderr.read_to_end(&mut buf).map(|_| buf)
     });
 
-    let timeout = Duration::from_secs(timeout_secs);
-    let start = Instant::now();
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(s)) => break s,
-            Ok(None) => {
-                if start.elapsed() >= timeout {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    // kill/wait でパイプが閉じるため reader スレッドは EOF で必ず終了する。
-                    // タイムアウト経路でも join してスレッドを回収してから抜ける
-                    // (detach するとプロセス終了まで残り、スレッドリークの温床になる)。
-                    let _ = stdout_handle.join();
-                    let _ = stderr_handle.join();
-                    return Err(AppError::AiUsageError(format!(
-                        "ai-usage timed out after {timeout_secs}s"
-                    )));
-                }
-                thread::sleep(Duration::from_millis(50));
-            }
-            Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                let _ = stdout_handle.join();
-                let _ = stderr_handle.join();
-                return Err(AppError::AiUsageError(format!("ai-usage wait failed: {e}")));
-            }
-        }
-    };
+    let status = wait_for_process(&mut child, Duration::from_secs(timeout_secs), || {
+        stdout_handle.is_finished() && stderr_handle.is_finished()
+    })
+    .map_err(|e| AppError::AiUsageError(format!("ai-usage wait failed: {e}")))?
+    .ok_or_else(|| AppError::AiUsageError(format!("ai-usage timed out after {timeout_secs}s")))?;
 
-    let stdout_buf = stdout_handle.join().unwrap_or_default();
-    let stderr_buf = stderr_handle.join().unwrap_or_default();
+    let stderr_buf = stderr_handle
+        .join()
+        .map_err(|_| AppError::AiUsageError("ai-usage stderr reader failed".into()))?
+        .map_err(|e| AppError::AiUsageError(format!("failed to read ai-usage stderr: {e}")))?;
 
     if !status.success() {
         return Err(AppError::AiUsageError(format!(
@@ -400,7 +377,10 @@ fn run_command_with_timeout(command: &[String], timeout_secs: u64) -> Result<Vec
             String::from_utf8_lossy(&stderr_buf).trim()
         )));
     }
-    Ok(stdout_buf)
+    stdout_handle
+        .join()
+        .map_err(|_| AppError::AiUsageError("ai-usage stdout reader failed".into()))?
+        .map_err(|e| AppError::AiUsageError(format!("failed to read ai-usage stdout: {e}")))
 }
 
 #[cfg(test)]
@@ -951,10 +931,10 @@ mod tests {
 
     #[test]
     fn fetch_snapshot_reports_timeout() {
-        // sleep 60 は 60 秒待つ。timeout=1 で強制終了して timeout エラー。
+        // exec で置き換えた直接の子を、1 秒で強制終了する。
         let cfg = AiUsageConfig {
             enabled: true,
-            command: vec!["sh".into(), "-c".into(), "sleep 60".into()],
+            command: vec!["sh".into(), "-c".into(), "exec sleep 60".into()],
             threshold_percent: 95.0,
             window: AiUsageWindow::Nearest,
             timeout_seconds: 1,
@@ -965,5 +945,22 @@ mod tests {
             "expected timeout error, got: {}",
             err
         );
+    }
+
+    #[test]
+    fn fetch_snapshot_times_out_when_another_process_holds_output_open() {
+        // シェルが終了しても、バックグラウンド処理が標準出力と標準エラーを保持する。
+        let start = std::time::Instant::now();
+        let error = run_command_with_timeout(
+            &[
+                "sh".into(),
+                "-c".into(),
+                "printf '{\"accounts\":[]}'; sleep 8 & exit 0".into(),
+            ],
+            1,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("timed out"));
+        assert!(start.elapsed() < Duration::from_secs(6));
     }
 }

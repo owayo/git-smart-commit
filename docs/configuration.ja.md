@@ -90,7 +90,7 @@ provider_timeout_seconds = 60
 | `codex_reasoning_effort` | Codex の `-c model_reasoning_effort` に渡す値（`low`、`medium`、`high`、`xhigh`、または空文字列で省略） | `"low"` |
 | `models.*` | 各プロバイダーのモデル | 設定例を参照 |
 | `provider_cooldown_minutes` | 失敗したプロバイダーのクールダウン。極端に大きい値は実質無期限として扱う | `60` |
-| `provider_timeout_seconds` | プロバイダー呼び出しのタイムアウト | `60` |
+| `provider_timeout_seconds` | プロバイダー呼び出しごとの期限。プロンプトの送信と応答の受信を含む | `60` |
 | `prefix_rules` | URL ベースのプレフィックス形式 | `[]` |
 | `prefix_scripts` | 外部プレフィックススクリプト | `[]` |
 | `ai_usage` | `ai-usage` CLI による残量ゲート（「残量ゲート」を参照） | 無効 |
@@ -134,6 +134,8 @@ providers = [
 **アカウントの切り替え（推奨: `env`）。** Codex と Claude Code は、`CODEX_HOME` / `CLAUDE_CONFIG_DIR` を見て使うアカウントと認証情報を決めます。これらをステップごとに `env` で設定すると、クォータが別々のアカウントをまたいでフォールバックできます。git-sc は `Command::env()` で明示的に上書きするので、git-sc を起動したシェルで `CODEX_HOME` / `CLAUDE_CONFIG_DIR` が export されていても、起動される CLI はその影響を受けません。`command` でラッパースクリプトを使う方法もありますが、`env` のほうが明示的で、`--debug` にはキーを表示します。認証情報を含みうる値は伏せます。AI プロンプトは全文を表示し、ステージした差分が含まれる場合があります。
 
 **独立したクールダウン。** クールダウンキーには `provider` + `model` + `env`（と `command`、または明示した `name`）が含まれるため、ステップごとに独立して優先度が下がります。`codex` のアカウント 1 がレート制限に達しても、`codex` のアカウント 2 や、別モデルの `antigravity` は引き続き使えます。
+
+複数のリポジトリで同時に実行しても、共有するクールダウン状態にそれぞれの失敗記録が残ります。
 
 ## prefix_type の値
 
