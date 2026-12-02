@@ -1,7 +1,7 @@
 use std::fs::OpenOptions;
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
@@ -190,26 +190,29 @@ impl GitService {
 
     /// 差分本文の末尾空白を保持するため、成功時の標準出力を整形せず返す。
     fn run_git_raw(&self, args: &[&str]) -> Result<String, AppError> {
-        let output = Command::new("git")
+        let output = self.git_output(args)?;
+        if !output.status.success() {
+            return Err(Self::git_failure(&output));
+        }
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    }
+
+    fn git_output(&self, args: &[&str]) -> Result<Output, AppError> {
+        Command::new("git")
             .args(args)
             .current_dir(&self.repo_path)
             .output()
-            .map_err(|e| AppError::GitError(e.to_string()))?;
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-            let msg = if stderr.is_empty() {
-                let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-                if stdout.is_empty() {
-                    format!("exit code: {}", output.status)
-                } else {
-                    stdout
-                }
-            } else {
-                stderr
-            };
-            return Err(AppError::GitError(msg));
+            .map_err(|e| AppError::GitError(e.to_string()))
+    }
+
+    fn git_failure(output: &Output) -> AppError {
+        for stream in [&output.stderr, &output.stdout] {
+            let text = String::from_utf8_lossy(stream);
+            if !text.trim().is_empty() {
+                return AppError::GitError(text.trim().to_owned());
+            }
         }
-        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+        AppError::GitError(format!("exit code: {}", output.status))
     }
 
     /// git コマンドを実行し、成功/失敗のみを返す（stdout不要のケース）
@@ -220,11 +223,7 @@ impl GitService {
 
     /// git コマンドを実行し、成功時は Some(stdout)、失敗時は None を返す
     fn try_run_git(&self, args: &[&str]) -> Option<String> {
-        let output = Command::new("git")
-            .args(args)
-            .current_dir(&self.repo_path)
-            .output()
-            .ok()?;
+        let output = self.git_output(args).ok()?;
 
         if output.status.success() {
             let result = String::from_utf8_lossy(&output.stdout).trim().to_string();
@@ -1206,7 +1205,7 @@ impl GitService {
     }
 
     /// ステージ済みの変更が存在するかチェック
-    pub fn has_staged_changes(&self) -> bool {
+    pub fn has_staged_changes(&self) -> Result<bool, AppError> {
         // git diff --cached --quiet は差分があると exit 1 を返す。
         //
         // `--no-relative` は差分取得側 (`DIFF_FORMAT_ARGS`) と基準をそろえるために必須。
@@ -1221,18 +1220,18 @@ impl GitService {
         // サブモジュールポインタ変更が `--quiet` から見えず exit 0(= 変更なし)になる。
         // `--submodule` は出力形式だけを変える設定なので、presence のみを見る
         // `--quiet` には影響せず、ここでは不要。
-        Command::new("git")
-            .args([
-                "diff",
-                "--cached",
-                "--quiet",
-                "--no-relative",
-                "--ignore-submodules=none",
-            ])
-            .current_dir(&self.repo_path)
-            .output()
-            .map(|o| !o.status.success())
-            .unwrap_or(false)
+        let output = self.git_output(&[
+            "diff",
+            "--cached",
+            "--quiet",
+            "--no-relative",
+            "--ignore-submodules=none",
+        ])?;
+        match output.status.code() {
+            Some(0) => Ok(false),
+            Some(1) => Ok(true),
+            _ => Err(Self::git_failure(&output)),
+        }
     }
 
     /// 指定されたメッセージでコミットを作成
@@ -1249,11 +1248,6 @@ impl GitService {
     /// auto_push が有効かどうかを判定
     pub fn is_auto_push_enabled(&self, config_auto_push: Option<bool>) -> bool {
         config_auto_push.unwrap_or(false)
-    }
-
-    /// 直前の差分を取得し、バイナリ・lock・除外対象の本文を省略する。空白の変更は残す。
-    pub fn get_last_commit_diff(&self) -> Result<String, AppError> {
-        self.get_commit_diff_by_hash("HEAD")
     }
 
     /// 直前のコミットを新しいメッセージで修正
@@ -1379,25 +1373,14 @@ impl GitService {
     /// 初回コミット前は `None` を返す。生成中に初回コミットが作られた場合も、
     /// `None` と `Some` の違いで検出する。終了コードで判定するためロケールに依存しない。
     pub fn head_snapshot(&self) -> Result<Option<String>, AppError> {
-        let output = Command::new("git")
-            .args(["rev-parse", "--verify", "--quiet", "HEAD^{commit}"])
-            .current_dir(&self.repo_path)
-            .output()
-            .map_err(|e| AppError::GitError(e.to_string()))?;
+        let output = self.git_output(&["rev-parse", "--verify", "--quiet", "HEAD^{commit}"])?;
 
         match output.status.code() {
             Some(0) => Ok(Some(
                 String::from_utf8_lossy(&output.stdout).trim().to_owned(),
             )),
             Some(1) => Ok(None),
-            _ => {
-                let stderr = String::from_utf8_lossy(&output.stderr);
-                if stderr.trim().is_empty() {
-                    Err(AppError::GitError(format!("exit code: {}", output.status)))
-                } else {
-                    Err(AppError::GitError(stderr.trim().to_owned()))
-                }
-            }
+            _ => Err(Self::git_failure(&output)),
         }
     }
 
@@ -1910,7 +1893,7 @@ mod tests {
             service.get_commit_message_by_hash("HEAD").unwrap(),
             "feat: signed subject"
         );
-        let diff = service.get_last_commit_diff().unwrap();
+        let diff = service.get_commit_diff_by_hash("HEAD").unwrap();
         assert!(diff.starts_with("diff --git "), "{diff}");
         assert!(!diff.contains("signature"), "{diff}");
         assert!(!diff.contains("test@example.com"), "{diff}");
@@ -4070,11 +4053,10 @@ index 555..666 100644
             repo_path: repo.to_path_buf(),
         };
 
-        let diff = service.get_last_commit_diff().unwrap();
+        let diff = service.get_commit_diff_by_hash("HEAD").unwrap();
         assert!(diff.contains("diff --git"));
         assert!(diff.contains("+first"));
-        // amend / reword / generate-for が使う各 API でルートの差分を保持する。
-        assert_eq!(service.get_commit_diff_by_hash("HEAD").unwrap(), diff);
+        // 複数コミットを受け取る generate-for でも同じ差分を読む。
         assert_eq!(
             service
                 .get_commit_diffs_by_hashes(&["HEAD".to_string()])
@@ -5255,7 +5237,17 @@ Binary files /dev/null and b/script.bin differ"#;
         let git = GitService {
             repo_path: temp.path().to_path_buf(),
         };
-        assert!(!git.has_staged_changes());
+        assert!(!git.has_staged_changes().unwrap());
+    }
+
+    #[test]
+    fn test_staged_check_fails_when_working_directory_is_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let git = GitService::with_repo_path(dir.path().join("missing"));
+        assert!(matches!(
+            git.has_staged_changes(),
+            Err(AppError::GitError(_))
+        ));
     }
 
     #[test]
@@ -5276,7 +5268,7 @@ Binary files /dev/null and b/script.bin differ"#;
         let git = GitService {
             repo_path: temp.path().to_path_buf(),
         };
-        assert!(git.has_staged_changes());
+        assert!(git.has_staged_changes().unwrap());
     }
 
     #[test]
@@ -5292,7 +5284,7 @@ Binary files /dev/null and b/script.bin differ"#;
         let git = GitService {
             repo_path: temp.path().to_path_buf(),
         };
-        assert!(!git.has_staged_changes());
+        assert!(!git.has_staged_changes().unwrap());
     }
 
     // ============================================================
@@ -5885,7 +5877,7 @@ Binary files /dev/null and b/script.bin differ"#;
         run_git_in(repo, &["add", "."]);
 
         assert!(
-            service.has_staged_changes(),
+            service.has_staged_changes().unwrap(),
             "有無判定は変化の前後どちらでも true なので、これだけでは検出できない"
         );
         assert_ne!(
@@ -6334,7 +6326,7 @@ Binary files /dev/null and b/script.bin differ"#;
         assert!(staged.contains(IGNORED_CONTENT_NOTICE), "{staged}");
 
         run_git_in(repo, &["commit", "-m", "move notes"]);
-        let committed = service.get_last_commit_diff().unwrap();
+        let committed = service.get_commit_diff_by_hash("HEAD").unwrap();
         assert!(!committed.contains("SECRET-LINE"), "{committed}");
         assert!(committed.contains(IGNORED_CONTENT_NOTICE), "{committed}");
     }
@@ -6647,7 +6639,12 @@ Binary files /dev/null and b/script.bin differ"#;
         let service = GitService::with_repo_path(repo.to_path_buf());
 
         assert!(service.get_diff_from_base(&base).unwrap().contains("+3"));
-        assert!(service.get_last_commit_diff().unwrap().contains("+3"));
+        assert!(
+            service
+                .get_commit_diff_by_hash("HEAD")
+                .unwrap()
+                .contains("+3")
+        );
         assert_eq!(service.get_commit_message_by_hash("HEAD").unwrap(), "c3");
         assert_eq!(service.get_head_first_parent_count().unwrap(), 3);
         assert!(!service.has_merge_commits_in_range(1).unwrap());
@@ -6677,7 +6674,12 @@ Binary files /dev/null and b/script.bin differ"#;
         std::fs::write(repo.join(&second), "file named like the second commit\n").unwrap();
         let service = GitService::with_repo_path(repo.to_path_buf());
 
-        assert!(service.get_last_commit_diff().unwrap().contains("+2"));
+        assert!(
+            service
+                .get_commit_diff_by_hash("HEAD")
+                .unwrap()
+                .contains("+2")
+        );
         assert_eq!(service.get_commit_message_by_hash("HEAD").unwrap(), "c2");
         service.soft_reset_to(&first).unwrap();
         assert_eq!(git_output_in(repo, &["rev-parse", "HEAD"]), first);

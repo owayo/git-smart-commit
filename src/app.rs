@@ -993,7 +993,7 @@ impl App {
         // 確認してコミット
         if cli.auto_confirm || self.confirm_commit()? {
             // コミット直前にステージ済み変更を再確認（競合状態防止）
-            if !self.git.has_staged_changes() {
+            if !self.git.has_staged_changes()? {
                 // 生成は済んでいるので、結末を残さないと生成ログでは
                 // エラーの無い `failed` になる。正常な見送りとして記録する
                 self.record_dev_log_result("skipped", provider_name, &message, None);
@@ -1050,10 +1050,11 @@ impl App {
         // 差分を読む「前」の HEAD を控える。amend が書き換えるのは HEAD そのものなので、
         // 生成中に別の端末がコミットすると、旧コミットを説明したメッセージで
         // 別のコミットを書き換えてしまう(新しいコミットの元メッセージは失われる)。
-        let head_before_generate = self.git.head_snapshot()?;
-
-        // 直前のコミットのdiffを取得
-        let diff = self.git.get_last_commit_diff()?;
+        let target = self
+            .git
+            .head_snapshot()?
+            .ok_or_else(|| AppError::InvalidCommitHash("HEAD".to_owned()))?;
+        let diff = self.git.get_commit_diff_by_hash(&target)?;
         if diff.trim().is_empty() {
             return Err(AppError::NoChanges);
         }
@@ -1061,9 +1062,8 @@ impl App {
         // プレフィックスモードを判定
         let prefix_mode = self.get_prefix_mode(cli.quiet);
 
-        // フォーマット検出用に直近のコミットを取得（amendするコミットはスキップ）
-        let recent_commits = self.git.get_recent_commits(6)?;
-        let recent_commits: Vec<String> = recent_commits.into_iter().skip(1).collect();
+        // 件名が空でも対象のコミットだけを飛ばし、直前の 5 件から形式を判定する。
+        let recent_commits = self.git.get_recent_commits_before(&target, 5)?;
 
         // Autoモードの場合のみ参照用に直近のコミットを表示
         if matches!(prefix_mode, PrefixMode::Auto) {
@@ -1106,7 +1106,7 @@ impl App {
         if cli.auto_confirm || self.confirm_amend()? {
             // 書き換え直前に HEAD を取り直す。生成中に別プロセスがコミットしていると、
             // 生成済みメッセージが説明していないコミットを書き換えることになる。
-            if self.git.head_snapshot()? != head_before_generate {
+            if self.git.head_snapshot()?.as_ref() != Some(&target) {
                 return Err(AppError::InvalidArgument(
                     "メッセージ生成中に HEAD が移動しました。生成済みメッセージは現在の HEAD を反映していないため中止します。再実行してください"
                         .to_string(),
@@ -1186,7 +1186,7 @@ impl App {
             println!("{}", format!("Commits to squash: {}", commit_count).cyan());
         }
 
-        if !cli.dry_run && self.git.has_staged_changes() {
+        if !cli.dry_run && self.git.has_staged_changes()? {
             return Err(AppError::InvalidArgument(
                 "squash を実行する前に staged 変更を commit、unstage、または stash してください"
                     .to_string(),
@@ -1234,7 +1234,7 @@ impl App {
             // エディタが `git add` すると、無関係な変更が squash コミットへ
             // 巻き込まれてしまうため、reset 直前に取り直す
             // (通常コミット経路が commit 直前に再確認しているのと同じ防御)。
-            if self.git.has_staged_changes() {
+            if self.git.has_staged_changes()? {
                 return Err(AppError::InvalidArgument(
                     "squash 開始後に staged 変更が追加されました。commit、unstage、または stash してから再実行してください"
                         .to_string(),

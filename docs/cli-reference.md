@@ -46,6 +46,7 @@ Root commit diffs are read with `git show --root`, so `log.showRoot = false` doe
 
 `--amend` note:
 - Also works when the current `HEAD` is the root commit.
+- Automatic format detection reads the five commits before that `HEAD` and uses their nonempty subjects.
 - Preserves unrelated staged changes instead of folding them into the amended commit.
 - Refuses when `HEAD` is the boundary commit of a shallow clone (for example right after `git clone --depth 1`). Git has not fetched that commit's parent, so the amended commit would lose it, and a force push would cut the branch history. Run `git fetch --unshallow` first.
 

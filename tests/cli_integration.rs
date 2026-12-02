@@ -903,6 +903,63 @@ fn test_reword_gets_earlier_subject_when_newer_subject_is_empty() {
         .stdout(predicate::str::contains("initial commit"));
 }
 
+/// amend 対象の件名が空でも、直前のコミットの件名を形式検出に使う。
+#[test]
+#[cfg(unix)]
+fn test_amend_keeps_parent_subject_when_head_subject_is_empty() {
+    let dir = setup_git_repo_with_commit();
+    let path = setup_fake_opencode_path(&dir);
+    std::fs::write(dir.path().join(".git-sc"), "providers = [\"opencode\"]\n").unwrap();
+    stage_change(&dir, "second\n");
+    assert!(
+        std::process::Command::new("git")
+            .args(["commit", "--allow-empty-message", "-qm", ""])
+            .current_dir(dir.path())
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    git_sc!()
+        .args(["--amend", "--dry-run", "--debug"])
+        .env("PATH", path)
+        .env("HOME", dir.path())
+        .env("XDG_CONFIG_HOME", dir.path())
+        .current_dir(dir.path())
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("initial commit"));
+}
+
+#[test]
+#[cfg_attr(windows, ignore)]
+fn test_squash_reports_unreadable_index_as_git_error() {
+    let dir = setup_git_repo_with_commit();
+    assert!(
+        std::process::Command::new("git")
+            .args(["branch", "base-point"])
+            .current_dir(dir.path())
+            .status()
+            .unwrap()
+            .success()
+    );
+    commit_change(&dir, "second\n", "second commit");
+    let original_head = head_hash(&dir);
+    std::fs::write(dir.path().join(".git/index"), b"invalid").unwrap();
+
+    git_sc!()
+        .args(["--squash", "base-point", "--yes"])
+        .env("HOME", dir.path())
+        .env("XDG_CONFIG_HOME", dir.path())
+        .env("LC_ALL", "C")
+        .current_dir(dir.path())
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("index"))
+        .stderr(predicate::str::contains("staged 変更").not());
+    assert_eq!(head_hash(&dir), original_head);
+}
+
 /// HEAD が同じでもタグは動くため、対象は生成前にコミット ID へ固定する。
 #[test]
 #[cfg(unix)]

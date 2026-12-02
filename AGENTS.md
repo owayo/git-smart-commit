@@ -80,12 +80,13 @@ AI module layout note:
 
 Recent-commit detection note:
 - `GitService::head_snapshot()` interprets the exit code of `git rev-parse --verify --quiet HEAD^{commit}`. An unborn HEAD returns `Ok(None)`, and unexpected Git errors are propagated.
-- `--reword` reads up to five commits immediately preceding the fixed target ID. Git skips the target before Rust discards empty subjects, so blank subjects cannot shift the examples.
+- `--amend` and `--reword` read up to five commits immediately preceding the fixed target ID. Git skips the target before Rust discards empty subjects, so blank subjects cannot shift the examples.
 
 Repository detection note:
 - `GitService::verify_repository()` asks Git whether the current directory is inside a work tree instead of trusting a `.git` path. A plain `.git` file or directory is not treated as a valid repository by itself.
 
 Operation mode safety note:
+- `has_staged_changes()` maps Git diff exit codes 0 and 1 to clean and staged respectively. A Git execution error propagates to the commit or squash caller before it modifies history.
 - `--amend`, `--squash`, `--reword`, and `--generate-for` are mutually exclusive at CLI argument parsing time, so invalid combinations fail instead of silently choosing one workflow.
 - **Every revision handed to git is followed by `--`, and commit lookups pass the resolved commit ID.** Without `--`, git also checks a revision argument against working-tree file names, so an untracked file named `HEAD` (or named like the target) broke `--amend` / `--squash` / `--reword` / `--generate-for` with `fatal: ambiguous argument 'HEAD': both revision and filename`; `--end-of-options` guards against option injection but is *not* a substitute for `--`. This covers `get_diff_from_base`, `has_merge_commits_in_range`, `get_head_first_parent_count`, `get_commit_diff_by_hash`, `get_commit_message_by_hash` and `soft_reset_to`. Separately, `get_commit_diff_by_hash` / `get_commit_message_by_hash` now resolve the argument with `resolve_commit_hash()` first and show that ID: given an annotated tag (`--generate-for v1`), `git show` printed the tag object itself — `tag v1`, `Tagger: name <email>` and the tag message — ahead of the diff, and it went into the prompt, which is the same class of leak `--no-show-signature` exists to prevent. Regression tests: `test_history_apis_work_with_file_named_head_in_cwd`, `test_commit_apis_work_with_file_named_like_target_commit`, `test_commit_lookup_by_annotated_tag_excludes_tag_object` (unit), `test_history_modes_work_with_file_named_head_in_repository` (integration).
 - `--squash` rejects pre-existing staged changes before `git reset --soft` so unrelated staged files are not folded into the squash commit. That check runs **twice**: once up front, and again immediately before `git reset --soft`. The gap between them is the whole AI generation plus the confirmation prompt — tens of seconds during which another terminal or an editor's auto-save can `git add`, and anything staged in that window would be folded into the squash commit. The second check mirrors what the normal commit path already does just before committing.
@@ -136,7 +137,7 @@ Reword safety note:
 
 Amend safety note:
 - Commit diff reads pass `git show --root` to override `log.showRoot=false`, which otherwise hides every root-commit change and makes amend, reword and generate-for fail with `NoChanges`. `test_get_last_commit_diff_on_root_commit` exercises both values through all diff APIs; `test_root_commit_modes_ignore_log_show_root_false` covers the three real CLI modes.
-- `GitService` reads the last-commit diff via `git show HEAD`, so `--amend` also works when the current `HEAD` is the root commit.
+- Amend reads the diff and format examples from the commit ID captured at entry.
 - `GitService::amend_commit()` uses `git commit --amend --only` so unrelated staged changes remain staged instead of being included in the amended commit.
 - `amend_commit()` refuses when `HEAD` is a shallow clone's boundary (a depth-1 clone, typically): git treats that commit as parentless, so the amended commit would lose its parent line and a force push would cut the branch history. See the shallow-boundary bullet in the reword note.
 
