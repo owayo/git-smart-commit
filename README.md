@@ -114,7 +114,7 @@ make install
 
 After installing with winget, open a new terminal: the portable package updates your `PATH`, and already-running shells do not pick up the change.
 
-Apple Intelligence is not included in the Homebrew, winget, Cargo, or GitHub Releases builds. On macOS, installing from source enables it: `make install` builds with the `apple-ai` feature, copies it to a temporary file, and then atomically replaces the installed binary (this avoids stale per-inode code-signature validation after reinstalling over an existing command).
+Apple Intelligence is not included in the Homebrew, winget, Cargo, or GitHub Releases builds. On macOS, installing from source enables it: `make install` builds with the `apple-ai` feature, uses Cargo to select the executable from the configured build directory, and atomically replaces the installed binary (this avoids stale per-inode code-signature validation after reinstalling over an existing command).
 
 ## Quickstart
 
@@ -237,6 +237,7 @@ make ci      # Run the same checks as CI (no changes)
 | `make build` | Build a debug binary |
 | `make release` | Build a release binary |
 | `make test` | Run the tests |
+| `make test-install` | Verify installation with a custom Cargo output directory |
 | `make lint` | Run clippy with warnings as errors |
 | `make fmt` | Format the code (rewrites files) |
 | `make fmt-check` | Check the formatting (no changes) |

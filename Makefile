@@ -44,7 +44,7 @@ endif
 RUN := $(if $(MISE),$(MISE) exec --,)
 endif
 
-.PHONY: help setup build release test lint fmt fmt-check check ci install uninstall clean
+.PHONY: help setup build release test test-install lint fmt fmt-check check ci install uninstall clean
 
 ## 準備
 
@@ -65,6 +65,9 @@ release: ## Build a release binary (with Apple Intelligence on macOS)
 test: ## Run the tests
 	$(RUN) cargo test $(CARGO_FLAGS)
 
+test-install: ## Check installation with a custom Cargo output directory
+	$(RUN) sh tests/make-install.sh "$(MAKE)"
+
 # Linux CI と macOS 配布版は apple-ai を使わないため、macOS でも両構成を検査する。
 # ai/apple.rs だけが構築するエラー型などは、機能を外すと未使用になる。
 lint: ## Run clippy with warnings as errors (on macOS, with and without Apple Intelligence)
@@ -81,7 +84,7 @@ fmt-check: ## Check the formatting (no changes)
 
 check: fmt-check lint ## Run fmt-check and lint (no changes)
 
-ci: check test ## Run the same checks as CI (no changes)
+ci: check test test-install ## Run the same checks as CI (no changes)
 
 ## インストール
 
@@ -89,15 +92,17 @@ ci: check test ## Run the same checks as CI (no changes)
 # macOS は署名検証を inode ごとにキャッシュするため、直接上書きすると起動直後に
 # SIGKILL（exit 137）になる場合がある。リンカーの ad hoc 署名を保持し、再署名しない。
 # 固定の識別子による再署名では、バージョン間で権限を維持できない。
-# コピー失敗時は trap で一時ファイルを削除する。
+# release でロックファイルを検証し、Cargo に同じビルドキャッシュから成果物を配備させる。
+# cargo install 単独では --locked を指定しても古いロックファイルを受理する場合がある。
 install: release ## Install the release binary to INSTALL_PATH (default /usr/local/bin)
 	@mkdir -p "$(INSTALL_PATH)"
 	@set -eu; \
-		temp_path=$$(mktemp "$(INSTALL_PATH)/.$(BINARY_NAME).tmp.XXXXXX"); \
-		trap 'rm -f "$$temp_path"' 0 1 2 15; \
-		cp "target/release/$(BINARY_NAME)" "$$temp_path"; \
-		chmod 0755 "$$temp_path"; \
-		mv -f "$$temp_path" "$(INSTALL_PATH)/$(BINARY_NAME)"
+		temp_root=$$(mktemp -d "$(INSTALL_PATH)/.$(BINARY_NAME).tmp.XXXXXX"); \
+		trap 'rm -rf "$$temp_root"' 0; \
+		trap 'exit 1' 1 2 15; \
+		$(RUN) cargo install --quiet --path . --root "$$temp_root" --no-track --bin "$(BINARY_NAME)" $(CARGO_FLAGS) $(CARGO_FEATURES); \
+		chmod 0755 "$$temp_root/bin/$(BINARY_NAME)"; \
+		mv -f "$$temp_root/bin/$(BINARY_NAME)" "$(INSTALL_PATH)/$(BINARY_NAME)"
 
 uninstall: ## Remove the binary from INSTALL_PATH
 	rm -f "$(INSTALL_PATH)/$(BINARY_NAME)"

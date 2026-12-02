@@ -114,7 +114,7 @@ make install
 
 winget で入れた後は、新しいターミナルを開いてください。portable パッケージは `PATH` を書き換えるだけなので、起動中のシェルには反映されません。
 
-Homebrew・winget・Cargo・GitHub Releases のバイナリには Apple Intelligence が入っていません。macOS でソースから入れると有効になります。`make install` は `apple-ai` 機能を付けてビルドし、一時ファイルにコピーしてから、インストール済みのバイナリをアトミックに置き換えます。再インストール時に、inode 単位の古いコード署名検証キャッシュが残る問題を防ぐためです。
+Homebrew・winget・Cargo・GitHub Releases のバイナリには Apple Intelligence が入っていません。macOS でソースから入れると有効になります。`make install` は `apple-ai` 機能を付けてビルドし、Cargo の出力先から今回の実行ファイルを取得し、インストール済みのバイナリをアトミックに置き換えます。再インストール時に、inode 単位の古いコード署名検証キャッシュが残る問題を防ぐためです。
 
 ## クイックスタート
 
@@ -237,6 +237,7 @@ make ci      # CI と同じ検査 (書き換えない)
 | `make build` | デバッグ版をビルドする |
 | `make release` | リリース版をビルドする |
 | `make test` | テストを実行する |
+| `make test-install` | Cargo の出力先を変更した場合のインストールを検証する |
 | `make lint` | clippy を警告ゼロで通す |
 | `make fmt` | コードを整形する (書き換える) |
 | `make fmt-check` | 整形済みかを確かめる (書き換えない) |

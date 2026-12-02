@@ -20,7 +20,8 @@ make install    # Build and install to /usr/local/bin (Apple Intelligence enable
 make test       # Run tests
 make fmt        # Format code
 make check      # fmt-check + clippy (on macOS, clippy runs both without and with apple-ai)
-make ci         # The same checks as CI (check + test)
+make test-install # Check installation with a custom Cargo target directory
+make ci         # The same checks as CI (check + test + test-install)
 make clean      # Clean build artifacts
 ```
 
@@ -145,7 +146,7 @@ Notification safety note:
 - On macOS the notification path calls `CFStringCreateWithCString` for both the notification name and body. Each return value is null-checked before use, and any already-allocated CFString is `CFRelease`d before bailing out. `CFRelease(NULL)` is undefined behaviour, so this guard avoids a crash if CoreFoundation fails to allocate (e.g., under memory pressure).
 
 Installation safety note:
-- `make install` copies the release binary to a temporary file inside `INSTALL_PATH`, sets its executable permission, then replaces the installed command with `mv`. The linker already signs the macOS binary ad hoc; the install target preserves that signature. Do not copy directly over the installed inode: macOS caches signature validation per inode, so overwriting it can cause SIGKILL at startup (exit 137 with no output). The trap removes the temporary file if installation fails.
+- `make install` runs the locked release build, then uses `cargo install --path . --no-track` with a temporary root inside `INSTALL_PATH`. Cargo selects the artifact for the configured target directory and target triple. The final rename preserves the linker signature and replaces the inode atomically, which avoids stale macOS code-signature validation. The exit trap removes the temporary directory.
 
 winget distribution note:
 - The Windows build is published to `microsoft/winget-pkgs` as **`owayo.git-sc`** (`winget install owayo.git-sc`). The identifier is case-sensitive and effectively permanent — changing it later registers a *separate* package and orphans the old one — so it is pinned to the command name rather than the repository name (`git-smart-commit`). The first version was submitted by hand (PR #434002, komac 2.16.0 driven from macOS) because `winget-releaser` only calls `komac update` and fails with `Package ... does not exist in the winget-pkgs repository` until one version is merged. Later releases are automatic and preserve the nested structure (`InstallerType: zip` + `NestedInstallerType: portable` + `PortableCommandAlias: git-sc`), replacing only version / URL / SHA256.
