@@ -2,6 +2,10 @@
 
 How git-sc launches the providers that need special handling, and what changes per platform. Which providers run, in what order, and with which model or account is set in [configuration.md](configuration.md).
 
+## OpenCode
+
+If OpenCode reports `Transport: ECONNREFUSED` before returning a message, git-sc retries once with `--standalone` to start a private OpenCode server. If `command` already specifies `--server`, `--attach`, or `--standalone`, git-sc uses the selected connection mode for the entire call.
+
 ## Grok CLI
 
 The Grok provider drives the Grok Build TUI (`grok`, xAI). That CLI is a full coding agent — plan mode, cross-session memory, web search, and tool execution are all on by default — so git-sc constrains it to behave as a single-turn pure function:

@@ -15,6 +15,73 @@ macro_rules! git_sc {
     };
 }
 
+#[rstest::rstest]
+#[case("", "refused", 2, true)]
+#[case("", "still-refused", 2, false)]
+#[case("", "authentication", 1, false)]
+#[case("", "partial", 1, false)]
+#[case(", \"--server\", \"http://127.0.0.1:1234\"", "refused", 1, false)]
+#[case(", \"--attach=http://127.0.0.1:1234\"", "refused", 1, false)]
+#[case(", \"--standalone\"", "still-refused", 1, false)]
+#[cfg(unix)]
+fn test_opencode_retries_shared_service_refusal_once(
+    #[case] fixed_args: &str,
+    #[case] mode: &str,
+    #[case] attempts: usize,
+    #[case] succeeds: bool,
+) {
+    let dir = setup_git_repo_with_commit();
+    let path = setup_fake_opencode_path(&dir);
+    std::fs::write(
+        dir.path().join(".git-sc"),
+        format!(
+            "providers = [{{ provider = \"opencode\", command = [\"opencode\"{fixed_args}], \
+             model = \"mock/model\", env = {{ MOCK_MODE = \"{mode}\" }} }}]\n"
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("fake-bin/opencode"),
+        r#"#!/bin/sh
+printf '%s\n' "$*" >> attempts.txt
+case "$MOCK_MODE" in
+    authentication) echo 'Error: Unauthorized' >&2; exit 1 ;;
+    partial) echo 'fix: partial output' ;;
+    refused)
+        case " $* " in
+            *' --standalone '*) echo 'fix: recover OpenCode generation'; exit 0 ;;
+        esac
+        ;;
+esac
+printf '\033[91m\033[1mError: \033[0mTransport: ECONNREFUSED: Unable to connect. Is the computer able to access the url?\n' >&2
+exit 1
+"#,
+    )
+    .unwrap();
+
+    let result = git_sc!()
+        .args(["--generate-for", "HEAD"])
+        .env("PATH", path)
+        .env("HOME", dir.path())
+        .env("XDG_CONFIG_HOME", dir.path())
+        .current_dir(dir.path())
+        .assert();
+    if succeeds {
+        result
+            .success()
+            .stdout("fix: recover OpenCode generation\n");
+    } else {
+        result.failure().stdout("");
+    }
+
+    let calls = std::fs::read_to_string(dir.path().join("attempts.txt")).unwrap();
+    let calls: Vec<_> = calls.lines().collect();
+    assert_eq!(calls.len(), attempts, "{calls:?}");
+    if attempts == 2 {
+        assert_eq!(calls[1], format!("{} --standalone", calls[0]));
+    }
+}
+
 /// 構文・型・列挙値のエラーでも、設定値を警告に転載しない。
 #[rstest::rstest]
 #[case(

@@ -2,6 +2,10 @@
 
 特別な扱いが要るプロバイダーを git-sc がどう起動するか、プラットフォームによって何が変わるかをまとめています。どのプロバイダーをどの順に、どのモデルやアカウントで使うかは [configuration.ja.md](configuration.ja.md) で設定します。
 
+## OpenCode
+
+メッセージを受け取る前に OpenCode が `Transport: ECONNREFUSED` を返した場合、git-sc は `--standalone` を付けて専用の OpenCode サーバーで 1 回再試行します。`command` に `--server`、`--attach`、`--standalone` のいずれかを指定した場合は、その接続方法を使います。
+
 ## Grok CLI
 
 Grok プロバイダーは Grok Build TUI（`grok`、xAI）を使います。この CLI はコーディングエージェントで、plan モード、セッションをまたぐ memory、web 検索、ツール実行が既定で有効です。そのため git-sc は、1 ターンの純粋関数として振る舞うよう、次のフラグで制約をかけて起動します。
