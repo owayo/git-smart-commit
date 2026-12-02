@@ -1115,28 +1115,48 @@ impl AiService {
             self.print_debug_command(provider, step, model, prompt, debug_file);
         }
 
-        // プロセスを起動
-        let mut child = cmd.spawn().map_err(|e| {
-            if e.kind() == std::io::ErrorKind::NotFound {
-                AppError::AiProviderError(format!("{} not found", provider.name()))
-            } else {
-                AppError::AiProviderError(e.to_string())
-            }
-        })?;
+        let (exit_status, stdout_str, stderr_str) = loop {
+            let mut child = cmd.spawn().map_err(|e| {
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    AppError::AiProviderError(format!("{} not found", provider.name()))
+                } else {
+                    AppError::AiProviderError(e.to_string())
+                }
+            })?;
 
-        // stdout/stderr をスレッドで読み取りつつ、stdin にも別スレッドで書き込み、
-        // タイムアウト付きで完了を待機する。
-        // stdin 書き込みと stdout/stderr 読み取りを並行させることで、
-        // 大きいプロンプト使用時のパイプ双方向デッドロックを防ぐ
-        // (詳細は run_process_with_timeout のコメントを参照)。
-        let (exit_status, stdout_str, stderr_str) = self.run_process_with_timeout(
-            &mut child,
-            provider,
-            uses_stdin,
-            prompt,
-            // ログ無効時は複製しない
-            self.dev_log.is_some().then_some(&mut *captured),
-        )?;
+            // I/O を並行処理して、プロンプトを受け取る CLI のパイプ詰まりを防ぐ。
+            let (status, stdout, stderr) = self.run_process_with_timeout(
+                &mut child,
+                provider,
+                uses_stdin,
+                prompt,
+                self.dev_log.is_some().then_some(&mut *captured),
+            )?;
+
+            // OpenCode 2 の共有サービスが切断された場合は専用サーバーでやり直す。
+            // 接続方法の指定がある場合や、すでに応答を受け取った場合は再送しない。
+            if matches!(provider, AiProvider::Opencode)
+                && !status.success()
+                && stdout.trim().is_empty()
+                && stderr.contains("Transport: ECONNREFUSED: Unable to connect.")
+                && !cmd.get_args().any(|arg| {
+                    matches!(
+                        arg.to_str().and_then(|arg| arg.split('=').next()),
+                        Some("--server" | "--attach" | "--standalone")
+                    )
+                })
+            {
+                if self.debug {
+                    Self::emit_debug_line(
+                        self.debug_to_stderr,
+                        "OpenCode connection refused; retrying with --standalone",
+                    );
+                }
+                cmd.arg("--standalone");
+                continue;
+            }
+            break (status, stdout, stderr);
+        };
 
         let stdout_str = if let Some(output_file) = &codex_output_file {
             fs::read_to_string(output_file.path()).map_err(|e| {
