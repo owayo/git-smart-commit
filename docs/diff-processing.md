@@ -25,7 +25,7 @@ flowchart LR
 - Binary files replaced with a one-line summary (e.g. `[Binary] modified: <path>`) instead of their contents
 - Lockfile contents replaced with a path and change kind (added, modified, deleted, renamed, or copied), e.g. `[Lockfile] modified: Cargo.lock`. Renames and copies retain both paths; control characters such as newlines in paths are escaped.
 - Quoted diff headers with spaces or non-ASCII file paths are handled correctly
-- Files matching `.git-sc-ignore` patterns retain only their paths, with a notice that the contents were omitted
+- Files matching `.git-sc-ignore` patterns retain only their paths and an omission notice. Large-diff excerpts use the same path rules, including when blank lines separate file patches.
 - Diffs within 10,000 characters keep their existing format. Larger diffs retain a complete file overview with added/deleted line counts, then share a 10,000-character body budget across files. Small files return their unused share to larger files.
 
 Lockfile summaries need no configuration and apply to normal commits, amend, squash, reword, and `--generate-for`. Matching filenames in any directory are `*.lock`, `*.lockb`, `*.lockfile`, `package-lock.json`, `npm-shrinkwrap.json`, `pnpm-lock.yaml`, `go.sum`, and `Package.resolved`. The literal filenames `.lock`, `.lockb`, and `.lockfile` also match. The suffix rules cover files such as `Cargo.lock`, `yarn.lock`, `Gemfile.lock`, `composer.lock`, `uv.lock`, and `bun.lock`.

@@ -495,19 +495,13 @@ impl GitService {
                 }
 
                 // ignoreパターンにマッチするかチェック
-                let should_ignore = Self::ignore_candidate_paths(&lines[block_start..i])
-                    .iter()
-                    .any(|path| ignore.matched_path_or_any_parents(path, false).is_ignore());
-
                 // パスは残すが、本文とそれ以外のメタデータは AI に送らない。
                 // 元のヘッダーを使い、rename の両側やクォートされたパスも保持する。
-                if should_ignore {
+                if Self::is_ignored_block(&lines[block_start..i], ignore) {
                     filtered_lines.push(line);
                     filtered_lines.push(IGNORED_CONTENT_NOTICE);
                 } else {
-                    for line in lines.iter().take(i).skip(block_start) {
-                        filtered_lines.push(*line);
-                    }
+                    filtered_lines.extend_from_slice(&lines[block_start..i]);
                 }
                 continue;
             } else {
@@ -517,6 +511,12 @@ impl GitService {
         }
 
         filtered_lines.join("\n")
+    }
+
+    fn is_ignored_block(block: &[&str], ignore: &Gitignore) -> bool {
+        Self::ignore_candidate_paths(block)
+            .iter()
+            .any(|path| ignore.matched_path_or_any_parents(path, false).is_ignore())
     }
 
     /// `.git-sc-ignore` と照合するパスを diff ブロックから集める
@@ -858,28 +858,22 @@ impl GitService {
                 index += 1;
             }
             let block = &lines[start..index];
-            let raw = block.join("\n");
-            let filtered = match ignore {
-                Some(ignore) => Self::filter_ignored_files(&raw, ignore),
-                None => raw.clone(),
-            };
-            let ignored = filtered != raw;
-            // パスと省略通知は一覧に載せるので、本文の予算を使わない。
-            let content = if ignored {
-                String::new()
-            } else {
-                Self::summarize_diff(&filtered)
-            };
             let mut overview = Self::diff_block_overview(block);
-            if ignored {
-                overview.push(' ');
-                overview.push_str(IGNORED_CONTENT_NOTICE);
-            } else if content != filtered {
-                overview.push_str(" [lockfile/binary content omitted]");
-            }
+            // 既に分割した行で除外・要約を判定し、残す本文だけを連結する。
+            let (content, body_omitted) =
+                if ignore.is_some_and(|rules| Self::is_ignored_block(block, rules)) {
+                    overview.push(' ');
+                    overview.push_str(IGNORED_CONTENT_NOTICE);
+                    (String::new(), true)
+                } else if let Some(summary) = Self::summarize_diff_block(block) {
+                    overview.push_str(" [lockfile/binary content omitted]");
+                    (summary, true)
+                } else {
+                    (block.join("\n"), false)
+                };
             excerpts.push(DiffFileExcerpt {
                 overview,
-                body_omitted: content != raw,
+                body_omitted,
                 content,
             });
         }
@@ -944,14 +938,12 @@ impl GitService {
         //    summarize_diff は diff --git ヘッダーをサマリー行に変換するため、
         //    先に実行するとignoreパターンがバイナリファイルに適用されなくなる。
         let ignore = self.load_ignore_patterns()?;
-        let filtered = if let Some(ignore) = &ignore {
-            Self::filter_ignored_files(diff, ignore)
-        } else {
-            diff.to_string()
-        };
+        let filtered = ignore
+            .as_ref()
+            .map(|rules| Self::filter_ignored_files(diff, rules));
 
         // 2. バイナリ・lock ファイルをサマリーに変換
-        let filtered = Self::summarize_diff(&filtered);
+        let filtered = Self::summarize_diff(filtered.as_deref().unwrap_or(diff));
 
         // 3. 文字数制限を適用
         Ok(Self::truncate_diff_with_source(
@@ -1074,7 +1066,7 @@ impl GitService {
     fn summarize_diff(diff_text: &str) -> String {
         // CRLF の `\r` を残すため `lines()` は使わない(split_diff_lines を参照)
         let lines = Self::split_diff_lines(diff_text);
-        let mut filtered_lines = Vec::new();
+        let mut result = String::new();
         let mut i = 0;
         while i < lines.len() {
             let block_start = i;
@@ -1084,13 +1076,18 @@ impl GitService {
                     i += 1;
                 }
                 if let Some(summary) = Self::summarize_diff_block(&lines[block_start..i]) {
-                    filtered_lines.push(summary);
+                    result.push_str(&summary);
+                    result.push('\n');
                     continue;
                 }
             }
-            filtered_lines.extend(lines[block_start..i].iter().map(|line| (*line).to_string()));
+            for line in &lines[block_start..i] {
+                result.push_str(line);
+                result.push('\n');
+            }
         }
-        filtered_lines.join("\n")
+        result.pop();
+        result
     }
 
     // ============================================================
@@ -2677,6 +2674,23 @@ index 1234567..abcdefg 100644
         assert!(!overview.contains("[body truncated]"));
         assert!(!body.contains("hidden"));
         assert_eq!(body, if only_ignored { "" } else { visible });
+    }
+
+    #[test]
+    fn test_blank_line_between_diff_blocks_does_not_hide_visible_excerpt() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rules = GitignoreBuilder::new(dir.path());
+        rules.add_line(None, "ignored.txt").unwrap();
+        let rules = rules.build().unwrap();
+        let diff = format!(
+            "diff --git a/visible b/visible\n@@ -0,0 +1 @@\n+keep this\n\n\
+             diff --git a/large b/large\n@@ -0,0 +1 @@\n+{}",
+            "x".repeat(MAX_DIFF_CHARS)
+        );
+        let filtered = GitService::filter_ignored_files(&diff, &rules);
+        let result = GitService::truncate_diff_with_source(&filtered, &diff, Some(&rules));
+        assert!(result.contains("+keep this"));
+        assert!(!result.contains(IGNORED_CONTENT_NOTICE));
     }
 
     #[test]

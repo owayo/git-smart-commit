@@ -25,7 +25,7 @@ flowchart LR
 - バイナリファイルは中身を送らず、`[Binary] modified: <パス>` のような 1 行の要約に置き換え
 - lock ファイルは本文を送らず、`[Lockfile] modified: Cargo.lock` のようにパスと変更種別（追加・変更・削除・rename・copy）だけを送信。rename・copy は変更前後のパスを残し、パスに含まれる改行などの制御文字はエスケープ
 - スペースや非 ASCII 文字を含むパスの、クォートされた diff ヘッダーも正しく解析
-- `.git-sc-ignore` パターンに一致するファイルは、パスと本文を省略した旨だけを送信
+- `.git-sc-ignore` に一致するファイルは、パスと省略通知だけを送信。大きな差分の抜粋でも、ファイル間の空行にかかわらず同じパス規則で判定
 - 10,000 文字以内の差分は従来の形式を維持。それを超える場合は、全ファイルの一覧と追加・削除行数を残し、本文の 10,000 文字をファイルごとに配分。小さいファイルの余りは大きいファイルに再配分
 
 lock ファイルの要約は設定不要で、通常のコミット・amend・squash・reword・`--generate-for` に適用します。対象は任意のディレクトリにある `*.lock`、`*.lockb`、`*.lockfile`、`package-lock.json`、`npm-shrinkwrap.json`、`pnpm-lock.yaml`、`go.sum`、`Package.resolved` です。`.lock`・`.lockb`・`.lockfile` というファイル名自体も対象です。`Cargo.lock`、`yarn.lock`、`Gemfile.lock`、`composer.lock`、`uv.lock`、`bun.lock` などは拡張子で判定されます。
