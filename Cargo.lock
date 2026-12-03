@@ -359,7 +359,7 @@ dependencies = [
 
 [[package]]
 name = "git-sc"
-version = "26.12.100"
+version = "26.12.101"
 dependencies = [
  "assert_cmd",
  "chrono",
