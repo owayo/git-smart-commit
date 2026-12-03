@@ -697,6 +697,7 @@ fn test_each_mode_reports_outcome_in_its_own_wording() {
 }
 
 /// 状態ファイル(`~/.config/git-sc/.providers-state`)を読む。無ければ空文字列。
+#[cfg(unix)]
 fn read_provider_state(home: &std::path::Path) -> String {
     std::fs::read_to_string(home.join(".config/git-sc/.providers-state")).unwrap_or_default()
 }
@@ -1788,6 +1789,7 @@ fn read_single_dev_log(config_dir: &std::path::Path) -> serde_json::Value {
 }
 
 /// 開発ログを有効にしたグローバル設定を一時 HOME に置き、その設定ディレクトリを返す
+#[cfg(unix)]
 fn enable_dev_log_with_opencode(home: &std::path::Path) -> std::path::PathBuf {
     let config_dir = home.join(".config/git-sc");
     std::fs::create_dir_all(&config_dir).unwrap();

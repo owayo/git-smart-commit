@@ -37,4 +37,6 @@ Apple Intelligence provider uses [fm-rs](https://github.com/blacktop/fm-rs) (Rus
 
 ## Platform Notes
 
-- **Windows**: the Antigravity CLI (`agy`) provider is skipped with an explicit error. All providers launch through `cmd /C` on Windows (to support npm-installed `.cmd` shims), but cmd.exe cannot safely receive a multi-line diff prompt as a command-line argument, so passing it would corrupt the command (and is a known command-injection vector class, CVE-2024-24576). The fallback chain simply moves on to the next provider. Providers that read the prompt from stdin or a temp file (codex, claude, opencode, grok) are unaffected.
+On Windows, git-sc launches `agy.exe` directly and passes the multiline prompt as a single `-p` argument. For a custom `command`, specify the path to a native executable.
+
+OpenCode supports executables and npm batch shims on `PATH`. If a Bun launcher reports `could not find bin metadata file`, git-sc tries other OpenCode launchers on `PATH`, followed by the packaged executable in the same installation. An explicit executable path in `command` pins the launcher.

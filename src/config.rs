@@ -19,8 +19,7 @@ pub struct ModelsConfig {
     /// 表示名(例: "GPT-OSS 120B (Medium)")と slug(例: "gpt-oss-120b-medium")の
     /// どちらでも受理される。`agy models` がどちらを出力するかは agy のバージョンで
     /// 変わる(1.0.x = 表示名 / 1.1.10 = slug)ので、どちらか一方だけが正しいと
-    /// 仮定しないこと。未知の名前は agy が非ゼロ終了で明示的に弾くため、
-    /// 打ち間違いは既定モデルへの暗黙フォールバックではなくステップ失敗になる。
+    /// 仮定しないこと。未知の名前を agy が拒否した場合は同梱の既定値で再試行する。
     /// 空文字列なら `--model` を省略し agy 自身の既定モデルに委ねる。
     #[serde(default = "default_antigravity_model")]
     pub antigravity: String,

@@ -5,6 +5,8 @@
 //! その安全性ガード、ARG_MAX 事前チェック)もこのモジュールが担当する。
 
 use std::fs;
+#[cfg(windows)]
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use colored::Colorize;
@@ -16,6 +18,86 @@ use super::service::{AiProvider, AiService};
 use crate::config::ProviderStep;
 
 impl AiService {
+    /// npm は拡張子なしの POSIX スクリプトも配置する。Windows 用の起動先だけを選ぶ。
+    #[cfg(windows)]
+    fn windows_launchers<'a>(
+        bin: &'a str,
+        step: &'a ProviderStep,
+    ) -> impl Iterator<Item = (PathBuf, bool)> + 'a {
+        Self::binary_paths(bin, &step.env).filter_map(|path| {
+            let ext = path.extension()?.to_str()?;
+            let via_shell = if ext.eq_ignore_ascii_case("exe") || ext.eq_ignore_ascii_case("com") {
+                path.file_name()?.eq_ignore_ascii_case("cmd.exe")
+            } else if ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat") {
+                true
+            } else {
+                return None;
+            };
+            Some((path, via_shell))
+        })
+    }
+
+    /// Bun のシムが .bunx を読めなかった場合に限り、既存のインストール先を使う。
+    #[cfg(windows)]
+    pub(super) fn opencode_alternatives(step: &ProviderStep, failed: &Path) -> Vec<PathBuf> {
+        use std::io::Read;
+
+        let mut alternatives = Vec::new();
+        let mut add = |path: PathBuf| {
+            if path != failed && !alternatives.contains(&path) {
+                alternatives.push(path);
+            }
+        };
+        // 同じ PATH に正常な別のランチャーがあれば、検索順を維持して試す。
+        let bin = step
+            .command
+            .as_ref()
+            .and_then(|argv| argv.first())
+            .map_or("opencode", String::as_str);
+        if !bin.eq_ignore_ascii_case("opencode") && !bin.eq_ignore_ascii_case("opencode.exe") {
+            return Vec::new();
+        }
+        let launchers: Vec<_> = Self::windows_launchers(bin, step)
+            .map(|(path, _)| path)
+            .collect();
+        for path in &launchers {
+            add(path.clone());
+        }
+        for bin_dir in launchers.iter().filter_map(|path| path.parent()) {
+            let npm = bin_dir.join("node_modules");
+            let bun = bin_dir
+                .parent()
+                .filter(|_| bin_dir.ends_with("bin"))
+                .map(|root| root.join("install/global/node_modules"));
+            for modules in std::iter::once(npm).chain(bun) {
+                for package in [
+                    "@opencode/cli",
+                    "opencode-ai",
+                    #[cfg(target_arch = "x86_64")]
+                    "@opencode/cli-windows-x64-baseline",
+                    #[cfg(target_arch = "x86_64")]
+                    "opencode-windows-x64-baseline",
+                    #[cfg(target_arch = "aarch64")]
+                    "@opencode/cli-windows-arm64",
+                    #[cfg(target_arch = "aarch64")]
+                    "opencode-windows-arm64",
+                ] {
+                    let path = modules.join(package).join("bin/opencode.exe");
+                    // postinstall 未実行だと .exe が説明用のシェルスクリプトの場合がある。
+                    let mut magic = [0; 2];
+                    if fs::File::open(&path)
+                        .and_then(|mut f| f.read_exact(&mut magic))
+                        .is_ok()
+                        && &magic == b"MZ"
+                    {
+                        add(path);
+                    }
+                }
+            }
+        }
+        alternatives
+    }
+
     /// デバッグ用にコマンド文字列をフォーマット
     ///
     /// `model` は解決済みモデル(空なら省略)、`step` は env と command(実行バイナリ)の
@@ -156,14 +238,26 @@ impl AiService {
             .split_first()
             .ok_or_else(|| AppError::AiProviderError("empty command".to_string()))?;
 
-        // Windows: cmd /C 経由で実行する（npm等でインストールされた .cmd ラッパーに対応するため）
-        // Rust の Command::new() は .cmd/.bat ファイルを直接実行できないため、cmd /C が必要
+        // agy のプロンプトは改行や引用符を含むため、Windows でも通常の argv で渡す。
+        // OpenCode も解決したファイルを指定し、Bun が同じ場所の .bunx を参照できるようにする。
         #[cfg(windows)]
-        let mut cmd = {
-            let mut c = Command::new("cmd");
-            c.arg("/C").arg(bin);
-            c
-        };
+        let (mut cmd, via_shell) =
+            if matches!(provider, AiProvider::Antigravity | AiProvider::Opencode) {
+                let agy = matches!(provider, AiProvider::Antigravity);
+                let (path, via_shell) = Self::windows_launchers(bin, step)
+                .find(|(_, via_shell)| !agy || !via_shell)
+                .ok_or_else(|| AppError::AiProviderError(if agy {
+                    format!("No native executable for {bin}. Set command to the path to agy.exe.")
+                } else {
+                    format!("{bin} not found")
+                }))?;
+                // Rust は .cmd / .bat を cmd.exe で起動し、スクリプトのパスを引用する。
+                (Command::new(path), via_shell)
+            } else {
+                let mut cmd = Command::new("cmd");
+                cmd.args(["/C", bin]);
+                (cmd, true)
+            };
         #[cfg(not(windows))]
         let mut cmd = Command::new(bin);
 
@@ -187,34 +281,12 @@ impl AiService {
         // model が空文字列の場合、モデルパラメータを省略する
         let uses_stdin = match provider {
             AiProvider::Antigravity => {
-                // Windows では全プロバイダーを `cmd /C` 経由で起動するが、cmd.exe は
-                // Rust 標準の引数クォート(MSVCRT 方式の `\"`)を解釈しない。diff を含む
-                // プロンプトは常に改行や `"` を含むため、`-p` 引数渡しでは確実に
-                // コマンドラインが破損し、最悪は diff 内容を細工した任意コマンド実行
-                // (CVE-2024-24576 と同クラス)に繋がる。安全に渡す手段がないため、
-                // Windows では明示エラーにして次のプロバイダーへフォールバックさせる。
-                #[cfg(windows)]
-                {
-                    let _ = prompt;
-                    return Err(AppError::AiProviderError(
-                        "Antigravity (agy) is not supported on Windows: \
-                         prompts cannot be passed safely through cmd.exe"
-                            .to_string(),
-                    ));
+                Self::check_arg_size_limit(prompt)?;
+                if !model.is_empty() {
+                    cmd.args(["--model", model]);
                 }
-                // Antigravity CLI (`agy`) は `--model` に対応(空でなければ付与)。`--debug` は無い。
-                // プロンプトは `-p` 引数で渡す。長大な diff で OS の ARG_MAX を超えないよう
-                // 事前にプロンプト長をチェックし、超過時は明確なエラーで失敗させる。
-                #[cfg(not(windows))]
-                {
-                    Self::check_arg_size_limit(prompt)?;
-                    // モデル指定がある場合のみ `--model` を付与(空文字列なら agy 既定に委ねる)
-                    if !model.is_empty() {
-                        cmd.args(["--model", model]);
-                    }
-                    cmd.args(["-p", prompt]);
-                    false
-                }
+                cmd.args(["-p", prompt]);
+                false
             }
             AiProvider::Codex => {
                 // Codex のフックを常に無効化する。
@@ -312,7 +384,9 @@ impl AiService {
         // 完成したコマンドを検査し、設定値に加えて -f / --prompt-file / -o の
         // 一時パスも保護する。TEMP やユーザー名に含まれるメタ文字も対象になる。
         #[cfg(windows)]
-        Self::validate_windows_command_args(provider, &cmd)?;
+        if via_shell {
+            Self::validate_windows_command_args(provider, &cmd)?;
+        }
 
         // Claude Code はネスト実行を CLAUDECODE 環境変数で検出してブロックするため、
         // git-sc から Claude を呼ぶ場合は除去する
@@ -393,7 +467,6 @@ impl AiService {
     /// macOS は約 1 MB (ARG_MAX = 1,048,576)、Linux は約 2 MB (ARG_MAX = 2,097,152) が一般的だが、
     /// 環境変数や他の引数も同じ領域を共有するため、安全側に倒して 512 KiB を上限とする。
     /// 通常運用では `MAX_DIFF_CHARS` で diff が打ち切られるため、ここに到達するのは異常ケース。
-    #[cfg(any(not(windows), test))]
     pub(super) fn check_arg_size_limit(prompt: &str) -> Result<(), AppError> {
         const MAX_ARG_BYTES: usize = 512 * 1024;
         if prompt.len() > MAX_ARG_BYTES {
@@ -409,7 +482,7 @@ impl AiService {
 
     /// Windows の `cmd /C` 経由起動で危険な cmd.exe メタ文字を含むかを判定する。
     ///
-    /// Windows では全プロバイダーを `cmd /C <bin> <args...>` で起動する。Rust 標準の
+    /// `cmd /C <bin> <args...>` で起動する場合、Rust 標準の
     /// 引数クォートは「空白・タブ・空文字」のときだけ引用し、`&`/`|`/`<`/`>`/`^` などの
     /// cmd.exe メタ文字は素通しする。そのため空白を含まない細工値(例: `model = "x&calc"`)は
     /// 引用されず `cmd /C codex --model x&calc ...` となり、cmd.exe が `&` をコマンド区切りと
@@ -434,7 +507,7 @@ impl AiService {
         provider: &AiProvider,
         command: &Command,
     ) -> Result<(), AppError> {
-        for arg in command.get_args() {
+        for arg in std::iter::once(command.get_program()).chain(command.get_args()) {
             let arg = arg.to_string_lossy();
             if Self::windows_cmd_arg_has_metachar(&arg) {
                 return Err(AppError::AiProviderError(format!(
@@ -452,6 +525,28 @@ impl AiService {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn broken_bun_shim_can_use_the_installed_package_without_another_path_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        let modules = dir.path().join("install/global/node_modules");
+        let packaged = modules.join("@opencode/cli/bin/opencode.exe");
+        let stub = modules.join("opencode-ai/bin/opencode.exe");
+        for path in [&packaged, &stub] {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+        }
+        fs::create_dir(&bin).unwrap();
+        let failed = bin.join("opencode.EXE");
+        fs::write(&failed, []).unwrap();
+        fs::write(&packaged, b"MZ").unwrap();
+        fs::write(&stub, b"echo postinstall required").unwrap();
+        let mut step = ProviderStep::from_provider("opencode");
+        step.env.insert("PATH".into(), bin.to_str().unwrap().into());
+        step.env.insert("PATHEXT".into(), ".EXE".into());
+        assert_eq!(AiService::opencode_alternatives(&step, &failed), [packaged]);
+    }
 
     /// 設定値以外に、プロンプト・応答ファイルのパスにもメタ文字検査を適用する。
     #[test]

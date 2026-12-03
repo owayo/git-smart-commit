@@ -37,4 +37,6 @@ Apple Intelligence プロバイダーは、[fm-rs](https://github.com/blacktop/f
 
 ## プラットフォームの注意
 
-- **Windows**: Antigravity CLI（`agy`）プロバイダーは、明示的なエラーを出してスキップされます。Windows では、npm でインストールされる `.cmd` シムに対応するため、すべてのプロバイダーを `cmd /C` 経由で起動します。ところが cmd.exe は、複数行の diff を含むプロンプトをコマンドライン引数として安全に受け取れず、渡すとコマンドラインが壊れます。これは CVE-2024-24576 と同じ種類のコマンドインジェクションの経路でもあります。フォールバックチェーンは次のプロバイダーへ進みます。プロンプトを標準入力や一時ファイルで受け取るプロバイダー（codex、claude、opencode、grok）は影響を受けません。
+Windows では `agy.exe` を直接起動し、複数行の差分を `-p` の引数 1 個として渡します。`command` で起動先を指定する場合は、ネイティブ実行ファイルのパスを指定してください。
+
+OpenCode は `PATH` 上の実行ファイルと npm の `.cmd` に対応します。Bun のランチャーが `could not find bin metadata file` を返した場合は、`PATH` 上にある別の OpenCode と、同じインストール先にあるパッケージの実行ファイルを順に試します。`command` にフルパスを指定した場合はそのパスを使います。

@@ -33,6 +33,17 @@ pub enum AiProvider {
 }
 
 impl AiProvider {
+    fn model_in(self, models: &ModelsConfig) -> &str {
+        match self {
+            Self::Antigravity => &models.antigravity,
+            Self::Codex => &models.codex,
+            Self::Claude => &models.claude,
+            Self::Opencode => &models.opencode,
+            Self::Grok => &models.grok,
+            Self::AppleIntelligence => "",
+        }
+    }
+
     pub fn name(&self) -> &'static str {
         match self {
             AiProvider::Antigravity => "Antigravity CLI",
@@ -421,7 +432,7 @@ impl AiService {
         dev_log.record_attempt(AttemptRecord {
             index: dev_log.attempt_count(),
             provider: canonical_provider_key(&step.provider).to_string(),
-            step_label: Self::step_label(provider, step),
+            step_label: Self::step_label(provider, step, model),
             model: model.to_string(),
             env_keys: step.env.keys().cloned().collect(),
             retry,
@@ -614,24 +625,40 @@ impl AiService {
 
     /// 実行ファイルが PATH 上に存在するか。絶対/相対パスのラッパーも実在判定できる。
     fn is_binary_available(bin: &str, env: &std::collections::BTreeMap<String, String>) -> bool {
-        let bin_path = Path::new(bin);
-        if bin_path.is_absolute() || Self::has_path_separator(bin) {
-            return Self::is_executable_file(bin_path);
-        }
+        Self::binary_paths(bin, env).next().is_some()
+    }
 
-        let path_value = env
-            .get("PATH")
-            .map(std::ffi::OsString::from)
-            .or_else(|| std::env::var_os("PATH"));
-        let Some(path_value) = path_value else {
-            return false;
+    pub(super) fn binary_paths<'a>(
+        bin: &'a str,
+        env: &'a std::collections::BTreeMap<String, String>,
+    ) -> impl Iterator<Item = std::path::PathBuf> + 'a {
+        let dirs = if Path::new(bin).is_absolute() || Self::has_path_separator(bin) {
+            vec![std::path::PathBuf::new()]
+        } else {
+            Self::search_env(env, "PATH")
+                .map(|path| std::env::split_paths(&path).collect())
+                .unwrap_or_default()
         };
+        dirs.into_iter()
+            .flat_map(move |dir| Self::binary_candidates(&dir, bin, env))
+            .filter(|path| Self::is_executable_file(path))
+    }
 
-        std::env::split_paths(&path_value).any(|dir| {
-            Self::binary_candidates(&dir, bin, env)
-                .iter()
-                .any(|candidate| Self::is_executable_file(candidate))
-        })
+    fn search_env(
+        env: &std::collections::BTreeMap<String, String>,
+        key: &str,
+    ) -> Option<std::ffi::OsString> {
+        #[cfg(windows)]
+        let value = env
+            .iter()
+            .rev()
+            .find(|(k, _)| k.eq_ignore_ascii_case(key))
+            .map(|(_, v)| v);
+        #[cfg(not(windows))]
+        let value = env.get(key);
+        value
+            .map(std::ffi::OsString::from)
+            .or_else(|| std::env::var_os(key))
     }
 
     fn has_path_separator(bin: &str) -> bool {
@@ -642,18 +669,14 @@ impl AiService {
         let Ok(meta) = fs::metadata(path) else {
             return false;
         };
-        if !meta.is_file() {
-            return false;
-        }
-
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            meta.permissions().mode() & 0o111 != 0
+            meta.is_file() && meta.permissions().mode() & 0o111 != 0
         }
         #[cfg(not(unix))]
         {
-            true
+            meta.is_file()
         }
     }
 
@@ -671,10 +694,7 @@ impl AiService {
             if Path::new(bin).extension().is_some() {
                 return vec![direct];
             }
-            let pathext = env
-                .get("PATHEXT")
-                .map(std::ffi::OsString::from)
-                .or_else(|| std::env::var_os("PATHEXT"))
+            let pathext = Self::search_env(env, "PATHEXT")
                 .map(|v| {
                     v.to_string_lossy()
                         .split(';')
@@ -706,24 +726,21 @@ impl AiService {
 
     /// step に対して実際に使うモデルを解決する。
     /// step.model(非空) > [models].<provider> > 空文字列(=各 CLI 既定に委ねる)。
-    pub(super) fn resolve_model(&self, provider: &AiProvider, step: &ProviderStep) -> String {
-        if let Some(m) = step.model.as_deref().filter(|m| !m.is_empty()) {
-            return m.to_string();
-        }
-        match provider {
-            AiProvider::Antigravity => self.models.antigravity.clone(),
-            AiProvider::Codex => self.models.codex.clone(),
-            AiProvider::Claude => self.models.claude.clone(),
-            AiProvider::Opencode => self.models.opencode.clone(),
-            AiProvider::Grok => self.models.grok.clone(),
-            AiProvider::AppleIntelligence => String::new(),
-        }
+    pub(super) fn resolve_model<'a>(
+        &'a self,
+        provider: &AiProvider,
+        step: &'a ProviderStep,
+    ) -> &'a str {
+        step.model
+            .as_deref()
+            .filter(|m| !m.is_empty())
+            .unwrap_or_else(|| provider.model_in(&self.models))
     }
 
     /// ログ表示用のステップラベル(プロバイダー名 + モデル + アカウント識別)。
-    fn step_label(provider: &AiProvider, step: &ProviderStep) -> String {
+    fn step_label(provider: &AiProvider, step: &ProviderStep, model: &str) -> String {
         let mut label = provider.name().to_string();
-        let model = step.model.as_deref().filter(|m| !m.is_empty());
+        let model = (!model.is_empty()).then_some(model);
         let account = step.account_hint();
         let detail = match (model, account) {
             (Some(m), Some(a)) => Some(format!("{m}, {a}")),
@@ -839,6 +856,7 @@ impl AiService {
         // 応答を包んでいたタグ名を prefix として復元してよいかは、ステップに依らず決まる
         let expects_conventional = Self::expects_conventional_format(prefix_type, recent_commits);
 
+        let defaults = ModelsConfig::default();
         for step in &self.steps {
             // provider が解決できないステップはスキップ(from_config で除外済みだが念のため)。
             let provider = match AiProvider::from_str(&step.provider) {
@@ -849,13 +867,14 @@ impl AiService {
                 continue;
             }
 
-            let model = self.resolve_model(&provider, step);
+            let mut model = self.resolve_model(&provider, step);
+            let bundled = provider.model_in(&defaults);
 
             if !silent {
                 println!(
                     "  {} {}...",
                     "Using".dimmed(),
-                    Self::step_label(&provider, step).cyan()
+                    Self::step_label(&provider, step, model).cyan()
                 );
             }
 
@@ -864,9 +883,7 @@ impl AiService {
             const TRUNCATION_RETRIES: u32 = 1;
             let mut retries_left = TRUNCATION_RETRIES;
 
-            loop {
-                let retry = TRUNCATION_RETRIES - retries_left;
-
+            for retry in 0.. {
                 // Apple Intelligence: fm-rs feature 有効時はネイティブ呼び出し
                 #[cfg(all(target_os = "macos", feature = "apple-ai"))]
                 let result = if matches!(provider, AiProvider::AppleIntelligence) {
@@ -883,12 +900,12 @@ impl AiService {
                         agent_context,
                         timeout: Duration::from_secs(self.timeout_seconds),
                     };
-                    self.call_apple_step(&provider, step, &model, &request, retry, silent)
+                    self.call_apple_step(&provider, step, model, &request, retry, silent)
                 } else {
-                    self.call_provider(&provider, step, &model, &prompt, retry)
+                    self.call_provider(&provider, step, model, &prompt, retry)
                 };
                 #[cfg(not(all(target_os = "macos", feature = "apple-ai")))]
-                let result = self.call_provider(&provider, step, &model, &prompt, retry);
+                let result = self.call_provider(&provider, step, model, &prompt, retry);
 
                 match result {
                     Ok(CleanedResponse {
@@ -940,7 +957,7 @@ impl AiService {
                                     eprintln!(
                                         "  {} {} returned a {} message ({}); retrying",
                                         "⚠".yellow(),
-                                        Self::step_label(&provider, step),
+                                        Self::step_label(&provider, step, model),
                                         defect,
                                         subject.dimmed()
                                     );
@@ -956,7 +973,7 @@ impl AiService {
                                 eprintln!(
                                     "  {} {} kept returning a {} message ({})",
                                     "⚠".yellow(),
-                                    Self::step_label(&provider, step),
+                                    Self::step_label(&provider, step, model),
                                     defect,
                                     subject.dimmed()
                                 );
@@ -977,9 +994,28 @@ impl AiService {
                             eprintln!(
                                 "  {} {} failed: {}",
                                 "⚠".yellow(),
-                                Self::step_label(&provider, step),
+                                Self::step_label(&provider, step, model),
                                 e.to_string().red()
                             );
+                        }
+                        if matches!(e, AppError::AiModelUnavailable(_)) && !model.is_empty() {
+                            // 設定モデル → 同梱モデル → CLI 既定。同じ引数では再試行しない。
+                            model = if model == bundled { "" } else { bundled };
+                            retries_left = TRUNCATION_RETRIES;
+                            self.update_dev_log_attempt(
+                                None,
+                                vec!["model_unavailable".into()],
+                                "retry",
+                            );
+                            if !silent {
+                                let label = if model.is_empty() {
+                                    "CLI default"
+                                } else {
+                                    model
+                                };
+                                eprintln!("  Retrying {} with {label}...", provider.name());
+                            }
+                            continue;
                         }
                         // 手動指定時と、プロンプト起因の失敗では失敗記録をスキップする
                         if !self.provider_override && Self::should_record_failure(&e) {
@@ -1031,7 +1067,7 @@ impl AiService {
         dev_log.record_attempt(AttemptRecord {
             index: dev_log.attempt_count(),
             provider: canonical_provider_key(&step.provider).to_string(),
-            step_label: Self::step_label(provider, step),
+            step_label: Self::step_label(provider, step, model),
             model: model.to_string(),
             // 値は資格情報を含みうるので名前だけ残す
             env_keys: step.env.keys().cloned().collect(),
@@ -1109,8 +1145,17 @@ impl AiService {
             self.print_debug_command(provider, step, model, prompt, debug_file);
         }
 
+        #[cfg(windows)]
+        let mut other_launchers = None;
         let (exit_status, stdout_str, stderr_str) = loop {
             let mut child = cmd.spawn().map_err(|e| {
+                // CreateProcessW counts the entire quoted command line in UTF-16 units.
+                #[cfg(windows)]
+                if matches!(provider, AiProvider::Antigravity) && e.raw_os_error() == Some(206) {
+                    return AppError::AiProviderError(
+                        "Antigravity command exceeds the Windows limit of 32,767 UTF-16 units. Reduce the diff or agent context.".into()
+                    );
+                }
                 if e.kind() == std::io::ErrorKind::NotFound {
                     AppError::AiProviderError(format!("{} not found", provider.name()))
                 } else {
@@ -1127,6 +1172,44 @@ impl AiService {
                 self.dev_log.is_some().then_some(&mut *captured),
             )?;
 
+            #[cfg(windows)]
+            if matches!(provider, AiProvider::Opencode)
+                && !status.success()
+                && stdout.trim().is_empty()
+                && stderr
+                    .lines()
+                    .any(|line| line.trim() == "error: could not find bin metadata file")
+            {
+                let paths = other_launchers.get_or_insert_with(|| {
+                    Self::opencode_alternatives(step, Path::new(cmd.get_program())).into_iter()
+                });
+                if let Some(path) = paths.next() {
+                    if self.debug {
+                        Self::emit_debug_line(
+                            self.debug_to_stderr,
+                            &format!("OpenCode: retrying with {}", path.display()),
+                        );
+                    }
+                    let mut replacement = step.clone();
+                    let mut argv = vec![path.to_string_lossy().into_owned()];
+                    if let Some(original) = &step.command {
+                        argv.extend(original.iter().skip(1).cloned());
+                    }
+                    replacement.command = Some(argv);
+                    (cmd, _) = self.build_provider_command(
+                        provider,
+                        &replacement,
+                        model,
+                        prompt,
+                        temp_file.as_ref(),
+                        None,
+                    )?;
+                    continue;
+                }
+                return Err(AppError::AiProviderError(
+                    "OpenCode: could not find bin metadata file. Reinstall OpenCode or set command to a working opencode.exe.".into()
+                ));
+            }
             // OpenCode 2 の共有サービスが切断された場合は専用サーバーでやり直す。
             // 接続方法の指定がある場合や、すでに応答を受け取った場合は再送しない。
             if matches!(provider, AiProvider::Opencode)
@@ -2956,29 +3039,142 @@ mod tests {
         );
     }
 
-    /// Windows では全プロバイダーを `cmd /C` 経由で起動するが、cmd.exe は Rust 標準の
-    /// 引数クォートを解釈しないため、diff を含むプロンプトを `-p` 引数で安全に渡せない。
-    /// Antigravity はコマンド構築段階で明示エラーになり、フォールバックへ進むこと。
     #[cfg(windows)]
     #[test]
-    fn test_build_provider_command_rejects_antigravity_on_windows() {
+    fn test_windows_agy_passes_prompt_literally_and_refuses_batch_files() {
         let service = AiService::new();
-
-        let result = service.build_provider_command(
-            &AiProvider::Antigravity,
-            &ProviderStep::from_provider("antigravity"),
-            "",
-            "feat: test",
-            None,
-            None,
-        );
-
-        match result {
-            Err(AppError::AiProviderError(msg)) => {
-                assert!(msg.contains("Windows"), "unexpected message: {}", msg);
+        let dir = tempfile::tempdir().unwrap();
+        let mut step = ProviderStep::from_provider("agy");
+        step.env
+            .insert("Path".into(), dir.path().to_str().unwrap().into());
+        let model = "Gemini 3.5 Flash (Low)";
+        let prompt = "差分\n\"apples & pears\"\n%PATH%";
+        for extension in ["exe", "cmd", "bat"] {
+            let bin = format!("agy.{extension}");
+            fs::write(dir.path().join(&bin), []).unwrap();
+            step.command = Some(vec![bin.clone()]);
+            let result = service.build_provider_command(
+                &AiProvider::Antigravity,
+                &step,
+                model,
+                prompt,
+                None,
+                None,
+            );
+            if extension == "exe" {
+                let (cmd, stdin) = result.unwrap();
+                assert_eq!(Path::new(cmd.get_program()), dir.path().join(bin));
+                assert_eq!(
+                    cmd.get_args().collect::<Vec<_>>(),
+                    ["--model", model, "-p", prompt]
+                );
+                assert!(!stdin);
+            } else {
+                assert!(result.unwrap_err().to_string().contains("agy.exe"));
             }
-            other => panic!("expected AiProviderError, got {:?}", other.map(|_| ())),
         }
+    }
+
+    #[rstest]
+    #[case("retired", "invalid model selection", &["retired", "bundled"])]
+    #[case("retired", "both retired", &["retired", "bundled", "CLI"])]
+    #[case("bundled", "both retired", &["bundled", "CLI"])]
+    #[case("retired", "Unauthorized", &["retired"])]
+    fn test_model_fallback_order(
+        #[case] initial: &str,
+        #[case] diagnostic: &str,
+        #[case] expected: &[&str],
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let trace = dir.path().join("models.txt");
+        let mut service = AiService::new();
+        service.set_provider_override(AiProvider::Antigravity);
+        let bundled = ModelsConfig::default().antigravity;
+        service.models.antigravity = if initial == "bundled" {
+            bundled.clone()
+        } else {
+            initial.into()
+        };
+        let step = &mut service.steps[0];
+        // git alias を疑似 CLI として使い、Windows でも実際のネイティブ argv を通す。
+        let alias = r#"alias.generate=!f() {
+            model=CLI
+            if test "$1" = --model; then model=$2; fi
+            printf '%s\n' "$model" >> "$TRACE"
+            if test "$model" = retired || { test "$DIAG" = 'both retired' && test "$model" != CLI; }; then
+                if test "$DIAG" = Unauthorized; then echo Unauthorized >&2; else echo 'error: invalid model selection' >&2; fi
+                exit 1
+            fi
+            echo 'fix: handle missing model'
+        }; f"#;
+        step.command = Some(vec![
+            "git".into(),
+            "-c".into(),
+            alias.into(),
+            "generate".into(),
+        ]);
+        step.env
+            .insert("TRACE".into(), trace.to_str().unwrap().replace('\\', "/"));
+        step.env.insert("DIAG".into(), diagnostic.into());
+        let result =
+            service.generate_commit_message("diff", &[], Some("conventional"), false, true, None);
+        assert_eq!(result.is_ok(), diagnostic != "Unauthorized", "{result:?}");
+        let attempts = fs::read_to_string(trace).unwrap();
+        let expected: Vec<_> = expected
+            .iter()
+            .map(|m| if *m == "bundled" { &bundled } else { *m })
+            .collect();
+        assert_eq!(attempts.lines().collect::<Vec<_>>(), expected);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_opencode_recovers_from_missing_bun_metadata_on_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let broken = dir.path().join("broken bin");
+        let working = dir.path().join("working bin");
+        fs::create_dir(&broken).unwrap();
+        fs::create_dir(&working).unwrap();
+        fs::write(
+            broken.join("opencode.cmd"),
+            "@echo off\r\necho error: could not find bin metadata file 1>&2\r\nexit /b 1\r\n",
+        )
+        .unwrap();
+        fs::write(working.join("opencode.cmd"), "@echo off\r\nif not \"%1\"==\"fixed\" exit /b 2\r\nif not exist \"%~7\" exit /b 3\r\necho fix: use working OpenCode\r\n").unwrap();
+        // npm の拡張子なしの POSIX ランチャーが .cmd を隠さないことも確認する。
+        fs::write(working.join("opencode"), "#!/bin/sh\n").unwrap();
+        let mut step = ProviderStep::from_provider("opencode");
+        step.command = Some(vec!["opencode".into(), "fixed".into()]);
+        step.env.insert(
+            "PATH".into(),
+            std::env::join_paths([&broken, &working])
+                .unwrap()
+                .into_string()
+                .unwrap(),
+        );
+        let service = AiService::new();
+        let mut captured = CapturedOutput::default();
+        let message = service
+            .call_provider_inner(
+                &AiProvider::Opencode,
+                &step,
+                "mock/model",
+                "prompt",
+                &mut captured,
+            )
+            .unwrap();
+        assert_eq!(message.message, "fix: use working OpenCode");
+        step.command = Some(vec![broken.join("opencode.cmd").to_str().unwrap().into()]);
+        let error = service
+            .call_provider_inner(
+                &AiProvider::Opencode,
+                &step,
+                "mock/model",
+                "prompt",
+                &mut captured,
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("bin metadata"));
     }
 
     /// Antigravity (Unix系) はプロンプトを `-p` 引数で渡し、stdin を使わないこと
@@ -5699,7 +5895,7 @@ mod tests {
         step.model = Some("gpt-5.6-luna".to_string());
         step.env
             .insert("CODEX_HOME".to_string(), "/home/u/.codex-work".to_string());
-        let label = AiService::step_label(&AiProvider::Codex, &step);
+        let label = AiService::step_label(&AiProvider::Codex, &step, "gpt-5.6-luna");
         assert!(label.contains("gpt-5.6-luna"), "label: {label}");
         assert!(label.contains(".codex-work"), "label: {label}");
     }

@@ -364,7 +364,7 @@ impl AiService {
             if matches!(provider, AiProvider::Claude) && !stdout_str.trim().is_empty() {
                 let stderr_fallback = Self::extract_error("", provider);
                 if error_msg == stderr_fallback {
-                    return Err(AppError::AiProviderError(
+                    return Err(Self::classify_cli_error(
                         stdout_str
                             .lines()
                             .find(|l| !l.trim().is_empty())
@@ -374,7 +374,7 @@ impl AiService {
                     ));
                 }
             }
-            return Err(AppError::AiProviderError(error_msg));
+            return Err(Self::classify_cli_error(error_msg));
         }
 
         // exit code が 0 でも stderr にエラーがあれば失敗扱い
@@ -386,7 +386,7 @@ impl AiService {
             let lower = stderr_str.to_lowercase();
             if lower.contains("file not found") || lower.contains("error:") {
                 let error_msg = Self::extract_error(stderr_str, provider);
-                return Err(AppError::AiProviderError(error_msg));
+                return Err(Self::classify_cli_error(error_msg));
             }
         }
 
@@ -418,6 +418,38 @@ impl AiService {
         })
     }
 
+    /// CLI の診断行だけを判定する。プロンプトや正常なコミット文は検索しない。
+    fn classify_cli_error(message: String) -> AppError {
+        use std::sync::LazyLock;
+        static REJECTED_MODEL: LazyLock<regex::Regex> = LazyLock::new(|| {
+            regex::Regex::new(concat!(
+                r#"\bmodel\s+(?:(?:"[^"]+"|'[^']+'|`[^`]+`|\S+)\s+)?"#,
+                r"(?:(?:is|was|has been)\s+)?",
+                r"(?:not found|not supported|not available|no longer available|does not exist|retired|decommissioned)\b",
+            )).unwrap()
+        });
+        let lower = message.to_ascii_lowercase();
+        let unavailable = [
+            "invalid model selection",
+            "model unavailable",
+            "unknown model",
+            "unsupported model",
+            "model_not_found",
+            "providermodelnotfounderror",
+            "not a valid model",
+            "unrecognized model",
+        ]
+        .iter()
+        .any(|reason| lower.contains(reason))
+            || REJECTED_MODEL.is_match(&lower)
+            || (lower.contains("selected model") && lower.contains("may not exist"));
+        if unavailable {
+            AppError::AiModelUnavailable(message)
+        } else {
+            AppError::AiProviderError(message)
+        }
+    }
+
     /// stderrからエラーメッセージを抽出
     pub(super) fn extract_error(stderr: &str, provider: &AiProvider) -> String {
         match provider {
@@ -431,7 +463,10 @@ impl AiService {
                 // "critical error" / "Error:" を含む行
                 for line in stderr.lines() {
                     let trimmed = line.trim();
-                    if trimmed.contains("critical error") || trimmed.contains("Error:") {
+                    if trimmed.contains("critical error")
+                        || trimmed.contains("Error:")
+                        || trimmed.starts_with("error:")
+                    {
                         return trimmed.to_string();
                     }
                 }

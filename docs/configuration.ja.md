@@ -57,9 +57,7 @@ codex_reasoning_effort = "low"
 # `agy --model "<名前>"` に渡されます。表示名 (例: "GPT-OSS 120B (Medium)"、
 # "Gemini 3.8 Flash (Low)") と slug (例: "gpt-oss-120b-medium"、
 # "gemini-3.8-flash-low") のどちらでも指定できます。`agy models` がどちらを表示するかは
-# agy のバージョンで変わります (1.0.x は表示名、1.1.10 は slug、1.2.13 は両方)。未知の名前は
-# 非ゼロ終了で明示的に弾かれ、既定モデルへ黙って落ちることはないため、
-# 打ち間違いはそのステップの失敗として現れます。
+# agy のバージョンで変わります (1.0.x は表示名、1.1.10 は slug、1.2.13 は両方)。
 # 空文字列なら `--model` を省略し agy 自身の既定モデルに委ねます。
 # 旧 `gemini = "..."` キーは後方互換の入力エイリアスとして受理され、`antigravity` に
 # 昇格します(両方指定した場合は `antigravity` が優先)。
@@ -96,7 +94,9 @@ provider_timeout_seconds = 60
 | `ai_usage` | `ai-usage` CLI による残量ゲート（「残量ゲート」を参照） | 無効 |
 | `dev_log` | 開発者向け生成ログ（グローバル設定のみ。「開発者向け生成ログ」を参照） | 無効 |
 
-既存のグローバル設定ファイルは自動では書き換えられません。現在の Codex の既定モデルは `gpt-5.6-luna` です。既存の設定で使うには、`~/.config/git-sc/config.toml` の `models.codex` を更新してください。**Codex CLI を更新したら必ず確認してください。** 以前の既定値 `gpt-5.4-mini` は Codex から削除済みです。削除されたモデル名を指定しても、Codex が別のモデルで代わりに応答することはありません。HTTP 400 が返り、git-sc はこれをプロバイダーの失敗として扱ってクールダウンに入れます。そのため、古い `models.codex` が残っていると、Codex は毎回フォールバックチェーンから黙って外れます。この既定値は、API で利用でき、一覧に表示され、推論レベル `medium` に対応する Codex モデルの `input_tokens` を比べて、2026年9月17日（JST）に選び直したものです。計測条件は、空ディレクトリ、プロンプト `Reply ok.`、`--ignore-user-config --ignore-rules --ephemeral --sandbox read-only`、`model_reasoning_effort='medium'` です。結果は `gpt-5.6-luna` = 19609、`gpt-5.5` = 20181、`gpt-5.6-sol` = 21174、`gpt-5.6-terra` = 21174、`gpt-6-astra` = 22035 でした。いずれの試行も最終出力が `ok` でツール呼び出しはなく、2 回目の計測でも全モデルが同じ値を再現しました。
+既存のグローバル設定ファイルは自動では書き換えられません。現在の Codex の既定モデルは `gpt-5.6-luna` です。既存の設定で使うには、`~/.config/git-sc/config.toml` の `models.codex` を更新してください。CLI が指定モデルを認識できない場合や、アカウントでそのモデルを使えないと報告した場合は、同じプロバイダーで git-sc 同梱の既定モデルを試します。それも拒否された場合はモデル引数を省略し、CLI に選択を任せます。モデル指定のエラーでは同じ候補を繰り返さず、認証エラーやクォータ超過では従来のプロバイダーチェーンに進みます。
+
+この既定値は、API で利用でき、一覧に表示され、推論レベル `medium` に対応する Codex モデルの `input_tokens` を比べて、2026年9月17日（JST）に選び直したものです。計測条件は、空ディレクトリ、プロンプト `Reply ok.`、`--ignore-user-config --ignore-rules --ephemeral --sandbox read-only`、`model_reasoning_effort='medium'` です。結果は `gpt-5.6-luna` = 19609、`gpt-5.5` = 20181、`gpt-5.6-sol` = 21174、`gpt-5.6-terra` = 21174、`gpt-6-astra` = 22035 でした。いずれの試行も最終出力が `ok` でツール呼び出しはなく、2 回目の計測でも全モデルが同じ値を再現しました。
 
 Antigravity（`agy`）の既定モデルは `GPT-OSS 120B (Medium)` で、実測に基づいて選んでいます。`agy` 1.1.10 で print モードに `--output-format json` が加わり、リクエストごとの `usage` を取得できるようになりました。これで Codex と同じ `input_tokens` の比較ができます。それ以前の agy には機械可読な使用量の出力がなく、この既定値は公開価格を根拠にしていました。計測は 2026年8月4日（JST）に `agy` 1.1.10 で行い、空ディレクトリと固定プロンプト `Reply ok.` を使いました。結果は `gpt-oss-120b-medium` = 13680、`gemini-3.5-flash-medium` = 16994、`gemini-3.5-flash-low` = 16998、`gemini-3.1-pro-low` = 17684、`gemini-3.6-flash-low` = 18175、`gemini-3.6-flash-medium` = 18176、`claude-sonnet-4-6` = 19346 でした。いずれも 1 ターンで成功し、`gpt-oss-120b-medium` が次点より約 19% 少なかったため、既定値を維持しています。これは 1 リクエストあたりの最小オーバーヘッドの比較で、実作業での品質を保証するものではありません。既存の設定で使うには、`~/.config/git-sc/config.toml` の `models.antigravity` を追加・更新するか、`""` を指定して agy 自身の既定モデルに任せてください。
 

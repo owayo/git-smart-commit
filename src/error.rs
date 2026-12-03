@@ -24,6 +24,10 @@ pub enum AppError {
     #[error("{0}")]
     AiProviderError(String),
 
+    /// CLI が指定モデルを認識しない場合は、同じプロバイダーでモデルを切り替える。
+    #[error("{0}")]
+    AiModelUnavailable(String),
+
     /// プロンプトそのものが原因でプロバイダーが応答できなかった失敗。
     ///
     /// `AiProviderError` と分けているのはクールダウンの扱いが逆になるため。
