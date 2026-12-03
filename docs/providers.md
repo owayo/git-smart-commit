@@ -39,4 +39,4 @@ Apple Intelligence provider uses [fm-rs](https://github.com/blacktop/fm-rs) (Rus
 
 On Windows, git-sc launches `agy.exe` directly and passes the multiline prompt as a single `-p` argument. For a custom `command`, specify the path to a native executable.
 
-OpenCode supports executables and npm batch shims on `PATH`. If a Bun launcher reports `could not find bin metadata file`, git-sc tries other OpenCode launchers on `PATH`, followed by the packaged executable in the same installation. An explicit executable path in `command` pins the launcher.
+OpenCode supports executables and npm batch shims on `PATH`. If a Bun launcher fails to locate or start OpenCode, git-sc tries the executable from the same installation first. This avoids opening the session database with an older version elsewhere on `PATH`. An explicit executable path in `command` pins the launcher.

@@ -39,4 +39,4 @@ Apple Intelligence プロバイダーは、[fm-rs](https://github.com/blacktop/f
 
 Windows では `agy.exe` を直接起動し、複数行の差分を `-p` の引数 1 個として渡します。`command` で起動先を指定する場合は、ネイティブ実行ファイルのパスを指定してください。
 
-OpenCode は `PATH` 上の実行ファイルと npm の `.cmd` に対応します。Bun のランチャーが `could not find bin metadata file` を返した場合は、`PATH` 上にある別の OpenCode と、同じインストール先にあるパッケージの実行ファイルを順に試します。`command` にフルパスを指定した場合はそのパスを使います。
+OpenCode は `PATH` 上の実行ファイルと npm の `.cmd` に対応します。Bun のランチャーが OpenCode を見つけられないか起動できない場合は、同じインストール先の実行ファイルを優先します。これにより、`PATH` 上にある旧版がセッション DB を開いて失敗するのを防ぎます。`command` にフルパスを指定した場合はそのパスを使います。

@@ -450,6 +450,60 @@ impl AiService {
         }
     }
 
+    fn extract_opencode_error(stderr: &str) -> String {
+        use std::sync::LazyLock;
+
+        static ANSI_COLOR: LazyLock<regex::Regex> =
+            LazyLock::new(|| regex::Regex::new(r"\x1b\[[0-9;]*m").unwrap());
+        static JSON_HEADER: LazyLock<regex::Regex> =
+            LazyLock::new(|| regex::Regex::new(r"(?mi)^[ \t]*error:[ \t]*\{").unwrap());
+
+        let stderr = ANSI_COLOR.replace_all(stderr, "");
+        // OpenCode は "Error: {" に続けて JSON を出す。ログ全体ではなく診断の項目だけを表示する。
+        for header in JSON_HEADER.find_iter(&stderr) {
+            let Some(Ok(error)) = serde_json::Deserializer::from_str(&stderr[header.end() - 1..])
+                .into_iter::<serde_json::Value>()
+                .next()
+            else {
+                continue;
+            };
+            let name = error["name"].as_str();
+            let message = error["data"]["message"]
+                .as_str()
+                .or_else(|| error["message"].as_str());
+            let detail = [name, message]
+                .into_iter()
+                .flatten()
+                .filter_map(|text| text.lines().map(str::trim).find(|line| !line.is_empty()))
+                .collect::<Vec<_>>()
+                .join(": ");
+            if !detail.is_empty() {
+                return match error["data"]["ref"].as_str() {
+                    Some(reference)
+                        if reference.starts_with("err_")
+                            && reference
+                                .chars()
+                                .all(|c| c.is_ascii_alphanumeric() || c == '_') =>
+                    {
+                        format!("{detail} ({reference})")
+                    }
+                    _ => detail,
+                };
+            }
+        }
+
+        stderr
+            .lines()
+            .map(str::trim)
+            .find(|line| {
+                let lower = line.to_ascii_lowercase();
+                lower.contains("error") || lower.contains("failed")
+            })
+            .or_else(|| stderr.lines().map(str::trim).find(|line| !line.is_empty()))
+            .unwrap_or("opencode request failed")
+            .to_string()
+    }
+
     /// stderrからエラーメッセージを抽出
     pub(super) fn extract_error(stderr: &str, provider: &AiProvider) -> String {
         match provider {
@@ -528,22 +582,7 @@ impl AiService {
                     .unwrap_or("API request failed")
                     .to_string()
             }
-            AiProvider::Opencode => {
-                // opencode: エラー行を探す
-                for line in stderr.lines() {
-                    let trimmed = line.trim();
-                    let lower = trimmed.to_lowercase();
-                    if lower.contains("error") || lower.contains("failed") {
-                        return trimmed.to_string();
-                    }
-                }
-                // 最初の非空行またはジェネリックメッセージを返す
-                stderr
-                    .lines()
-                    .find(|l| !l.trim().is_empty())
-                    .unwrap_or("opencode request failed")
-                    .to_string()
-            }
+            AiProvider::Opencode => Self::extract_opencode_error(stderr),
             AiProvider::Grok => {
                 // grok CLI: clap 由来のエラーは `error:` プレフィックス、認証系は
                 // "You need to login" / "Rate limit" / "unauthorized" などが出やすい。

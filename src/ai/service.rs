@@ -1176,9 +1176,7 @@ impl AiService {
             if matches!(provider, AiProvider::Opencode)
                 && !status.success()
                 && stdout.trim().is_empty()
-                && stderr
-                    .lines()
-                    .any(|line| line.trim() == "error: could not find bin metadata file")
+                && Self::is_bun_launcher_error(&stderr)
             {
                 let paths = other_launchers.get_or_insert_with(|| {
                     Self::opencode_alternatives(step, Path::new(cmd.get_program())).into_iter()
@@ -1206,9 +1204,10 @@ impl AiService {
                     )?;
                     continue;
                 }
-                return Err(AppError::AiProviderError(
-                    "OpenCode: could not find bin metadata file. Reinstall OpenCode or set command to a working opencode.exe.".into()
-                ));
+                return Err(AppError::AiProviderError(format!(
+                    "OpenCode: {}. Reinstall OpenCode or set command to a working opencode.exe.",
+                    Self::extract_error(&stderr, provider)
+                )));
             }
             // OpenCode 2 の共有サービスが切断された場合は専用サーバーでやり直す。
             // 接続方法の指定がある場合や、すでに応答を受け取った場合は再送しない。
@@ -2466,6 +2465,28 @@ mod tests {
         let stderr = "log\nerror: connection failed\nmore log";
         let error = AiService::extract_error(stderr, &AiProvider::Opencode);
         assert_eq!(error, "error: connection failed");
+    }
+
+    #[test]
+    fn test_extract_error_opencode_reads_colored_json_diagnostic() {
+        let stderr = concat!(
+            "DEBUG level=error startup log\n",
+            "\x1b[91m\x1b[1mError: \x1b[0m{\r\n",
+            r#"  "name": "UnknownError", "data": {"message": "Unexpected server error.", "ref": "err_b53777a9", "body": "raw response"}"#,
+            "\r\n}\r\nmore logs\n",
+        );
+        let error = AiService::extract_error(stderr, &AiProvider::Opencode);
+        assert_eq!(
+            error,
+            "UnknownError: Unexpected server error. (err_b53777a9)"
+        );
+    }
+
+    #[test]
+    fn test_extract_error_opencode_strips_color_from_plain_diagnostic() {
+        let stderr = "\x1b[91m\x1b[1mError: \x1b[0mTransport: ECONNREFUSED: Unable to connect.\n";
+        let error = AiService::extract_error(stderr, &AiProvider::Opencode);
+        assert_eq!(error, "Error: Transport: ECONNREFUSED: Unable to connect.");
     }
 
     #[test]

@@ -37,7 +37,15 @@ impl AiService {
         })
     }
 
-    /// Bun のシムが .bunx を読めなかった場合に限り、既存のインストール先を使う。
+    #[cfg(windows)]
+    pub(super) fn is_bun_launcher_error(stderr: &str) -> bool {
+        stderr.contains("Bun failed to remap this bin to its proper location within node_modules.")
+            || stderr
+                .lines()
+                .any(|line| line.trim() == "error: could not find bin metadata file")
+    }
+
+    /// Bun のシムがパッケージを起動できなかった場合に、既存のインストール先を使う。
     #[cfg(windows)]
     pub(super) fn opencode_alternatives(step: &ProviderStep, failed: &Path) -> Vec<PathBuf> {
         use std::io::Read;
@@ -48,7 +56,6 @@ impl AiService {
                 alternatives.push(path);
             }
         };
-        // 同じ PATH に正常な別のランチャーがあれば、検索順を維持して試す。
         let bin = step
             .command
             .as_ref()
@@ -57,13 +64,16 @@ impl AiService {
         if !bin.eq_ignore_ascii_case("opencode") && !bin.eq_ignore_ascii_case("opencode.exe") {
             return Vec::new();
         }
-        let launchers: Vec<_> = Self::windows_launchers(bin, step)
+        let launchers = Self::windows_launchers(bin, step)
             .map(|(path, _)| path)
-            .collect();
-        for path in &launchers {
+            .filter(|path| path != failed);
+        // 同じインストール先の実体を先に試す。PATH 上の旧版を先に起動すると、
+        // 旧版が読めないセッション DB を開いて失敗することがある。
+        for path in std::iter::once(failed.to_path_buf()).chain(launchers) {
             add(path.clone());
-        }
-        for bin_dir in launchers.iter().filter_map(|path| path.parent()) {
+            let Some(bin_dir) = path.parent() else {
+                continue;
+            };
             let npm = bin_dir.join("node_modules");
             let bun = bin_dir
                 .parent()
@@ -528,7 +538,22 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn broken_bun_shim_can_use_the_installed_package_without_another_path_entry() {
+    fn detects_bun_shim_failure_without_matching_other_process_errors() {
+        assert!(AiService::is_bun_launcher_error(
+            "error: could not find bin metadata file\n"
+        ));
+        assert!(AiService::is_bun_launcher_error(concat!(
+            "error: could not create process\n\n",
+            "Bun failed to remap this bin to its proper location within node_modules.\n",
+        )));
+        assert!(!AiService::is_bun_launcher_error(
+            "error: could not create process\n"
+        ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn broken_bun_shim_tries_its_package_before_another_path_entry() {
         let dir = tempfile::tempdir().unwrap();
         let bin = dir.path().join("bin");
         let modules = dir.path().join("install/global/node_modules");
@@ -542,10 +567,18 @@ mod tests {
         fs::write(&failed, []).unwrap();
         fs::write(&packaged, b"MZ").unwrap();
         fs::write(&stub, b"echo postinstall required").unwrap();
+        let npm = dir.path().join("npm");
+        fs::create_dir(&npm).unwrap();
+        let other_launcher = npm.join("opencode.CMD");
+        fs::write(&other_launcher, []).unwrap();
         let mut step = ProviderStep::from_provider("opencode");
-        step.env.insert("PATH".into(), bin.to_str().unwrap().into());
-        step.env.insert("PATHEXT".into(), ".EXE".into());
-        assert_eq!(AiService::opencode_alternatives(&step, &failed), [packaged]);
+        let path = std::env::join_paths([bin, npm]).unwrap();
+        step.env.insert("PATH".into(), path.into_string().unwrap());
+        step.env.insert("PATHEXT".into(), ".EXE;.CMD".into());
+        assert_eq!(
+            AiService::opencode_alternatives(&step, &failed),
+            [packaged, other_launcher]
+        );
     }
 
     /// 設定値以外に、プロンプト・応答ファイルのパスにもメタ文字検査を適用する。
