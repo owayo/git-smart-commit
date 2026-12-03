@@ -54,22 +54,16 @@ auto_push = true
 codex_reasoning_effort = "low"
 
 # Model configuration
-# Antigravity CLI (`agy`) supports `--model`: the `antigravity` value is passed straight
-# to `agy --model "<name>"`. Either spelling works — the display name
-# (e.g. "GPT-OSS 120B (Medium)", "Gemini 3.8 Flash (Low)") or the slug
-# (e.g. "gpt-oss-120b-medium", "gemini-3.8-flash-low"). Which one `agy models` prints
-# varies by agy version (1.0.x: display names, 1.1.10: slugs, 1.2.13: both).
-# An empty string omits `--model` and lets agy pick its own default. A legacy `gemini = "..."` key is still
-# accepted as an input alias and is promoted to `antigravity` (an explicit `antigravity`
-# value wins if both are present).
+# Use a display name or slug from `agy models`. An empty string omits --model.
+# The legacy gemini key is also accepted.
 # Grok CLI supports `-m`: pass a model ID from `grok models`.
 # An empty string omits `-m` and lets grok pick its own default.
 [models]
-antigravity = "GPT-OSS 120B (Medium)"
-codex = "gpt-5.6-luna"
+antigravity = "gemini-4-hydrogen-low"
+codex = "gpt-6-luna"
 claude = "haiku"
-opencode = ""
-grok = ""
+opencode = "opencode/deepseek-v4.1-flash-free"
+grok = "grok-4.5"
 
 # Provider cooldown (minutes)
 provider_cooldown_minutes = 60
@@ -95,11 +89,7 @@ provider_timeout_seconds = 60
 | `ai_usage` | Residual quota gate via the `ai-usage` CLI (see "Residual Quota Gate") | disabled |
 | `dev_log` | Developer generation log (global config only; see "Developer Generation Log") | disabled |
 
-Existing global config files are not rewritten automatically. The current Codex default is `gpt-5.6-luna`; to use it in an existing setup, update `models.codex` in `~/.config/git-sc/config.toml`. When a CLI rejects the configured model as unknown or unsupported, git-sc retries the same provider with its bundled model. If that model is also rejected, git-sc omits the model flag and lets the CLI choose. Each choice is tried once for a model-selection failure. Authentication and quota failures follow the existing provider chain.
-
-This default was reselected on September 17, 2026 (JST) by comparing `input_tokens` for Codex models that are API-visible, listed, and support `medium` reasoning, using `Reply ok.` in an empty directory with `--ignore-user-config --ignore-rules --ephemeral --sandbox read-only` and `model_reasoning_effort='medium'`: `gpt-5.6-luna` = 19609, `gpt-5.5` = 20181, `gpt-5.6-sol` = 21174, `gpt-5.6-terra` = 21174, `gpt-6-astra` = 22035. All runs produced `ok` with no tool calls, and a second round reproduced every figure exactly.
-
-The default Antigravity (`agy`) model is `GPT-OSS 120B (Medium)`, chosen by measurement. `agy` 1.1.10 added `--output-format json` to print mode, which reports a per-request `usage` object, so the same `input_tokens` comparison used for Codex is now possible (earlier agy releases had no machine-readable usage output, and this default originally rested on published pricing instead). Measured August 4, 2026 (JST) with `agy` 1.1.10 using the fixed prompt `Reply ok.` in an empty directory: `gpt-oss-120b-medium` = 13680, `gemini-3.5-flash-medium` = 16994, `gemini-3.5-flash-low` = 16998, `gemini-3.1-pro-low` = 17684, `gemini-3.6-flash-low` = 18175, `gemini-3.6-flash-medium` = 18176, `claude-sonnet-4-6` = 19346. All runs succeeded in a single turn, and `gpt-oss-120b-medium` is the minimum by roughly 19%, so it remains the default. This measures minimal per-request overhead only and says nothing about real-workload quality. To use it in an existing setup, add or update `models.antigravity` in `~/.config/git-sc/config.toml`, or set it to `""` to defer to agy's own default.
+Omitting `[models]` uses the bundled models shown above. Set a value to `""` to use that CLI’s default. When a CLI reports that a named model is unknown or unavailable, git-sc tries the bundled model on the same account, followed by the CLI’s own default. Authentication and quota errors advance to the next provider.
 
 Provider cooldown state normalizes legacy aliases before reordering providers, so `gemini`/`agy` cooldown entries still apply to `antigravity`, and legacy `apple-ai` / `apple_intelligence` entries still apply to `apple-intelligence`. Running with `--debug` also prints a one-time notice when a legacy `gemini` provider alias is found in your config, reminding you that it is normalized to `antigravity`.
 
@@ -112,11 +102,11 @@ Each entry in `providers` can be either a plain string (provider name only) **or
 ```toml
 providers = [
   # Same provider, different accounts (switch via env: CODEX_HOME / CLAUDE_CONFIG_DIR).
-  { provider = "codex", model = "gpt-5.6-luna", env = { CODEX_HOME = "~/.codex" } },       # account 1
-  { provider = "codex", model = "gpt-5.6-luna", env = { CODEX_HOME = "~/.codex-work" } },  # account 2
+  { provider = "codex", model = "gpt-6-luna", env = { CODEX_HOME = "~/.codex" } },       # account 1
+  { provider = "codex", model = "gpt-6-luna", env = { CODEX_HOME = "~/.codex-work" } },  # account 2
   # Same provider, different model families (separate quotas).
-  { provider = "antigravity", model = "Gemini 3.8 Flash (Low)" },
-  { provider = "antigravity", model = "GPT-OSS 120B (Medium)" },
+  { provider = "antigravity", model = "gemini-4-hydrogen-low" },
+  { provider = "antigravity", model = "<another ID from agy models>" },
   # A plain string is still accepted (provider name only).
   "claude",
 ]

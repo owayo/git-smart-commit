@@ -183,11 +183,11 @@ prefix_type = "conventional"     # conventional, bracket, colon, emoji, plain, n
 auto_push = true                 # コミットに成功したら git push する (既定: false)
 
 [models]
-antigravity = "GPT-OSS 120B (Medium)"
-codex = "gpt-5.6-luna"
+antigravity = "gemini-4-hydrogen-low"
+codex = "gpt-6-luna"
 claude = "haiku"
-opencode = ""                    # "" なら各 CLI の既定モデルに任せる
-grok = ""
+opencode = "opencode/deepseek-v4.1-flash-free"                    # "" なら各 CLI の既定モデルに任せる
+grok = "grok-4.5"
 ```
 
 - 既定値が変わっても、既存の設定ファイルは書き換えられません。Codex CLI を更新したら、`models.codex` が Codex で使えるモデルを指しているか確かめてください。削除されたモデルのままだと呼び出しが毎回失敗し、Codex はフォールバックチェーンから黙って外れます。

@@ -183,11 +183,11 @@ prefix_type = "conventional"     # conventional, bracket, colon, emoji, plain, n
 auto_push = true                 # Run git push after a successful commit (default: false)
 
 [models]
-antigravity = "GPT-OSS 120B (Medium)"
-codex = "gpt-5.6-luna"
+antigravity = "gemini-4-hydrogen-low"
+codex = "gpt-6-luna"
 claude = "haiku"
-opencode = ""                    # "" leaves the choice to the CLI's own default
-grok = ""
+opencode = "opencode/deepseek-v4.1-flash-free"                    # "" leaves the choice to the CLI's own default
+grok = "grok-4.5"
 ```
 
 - Existing config files are not rewritten when a default changes. After a Codex CLI update, check that `models.codex` still names a model Codex serves: a removed model fails every call and silently drops Codex out of the chain.

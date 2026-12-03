@@ -20,7 +20,7 @@ Grok プロバイダーは Grok Build TUI（`grok`、xAI）を使います。こ
 | `--verbatim` | CLI 側でプロンプトを書き換えさせない |
 | `--prompt-file <一時ファイル>` | 大きな diff で `ARG_MAX` や cmd.exe のメタ文字問題を避ける |
 
-- **モデル**: ステップの `model` > `[models].grok` > 空（grok 自身の既定に委ねる）の順で解決します。空でない場合は `grok models` が返す ID を `-m "<id>"` として渡します。利用できる ID は変わるため、同梱の既定値は空にしています。
+- **モデル**: 既定値は `grok-4.5` です。`[models].grok` またはステップの `model` で上書きできます。利用可能な ID は `grok models` で確認できます。
 - **入手**: `grok` を `PATH` から実行できるようにしてください。見つからない場合、このステップはスキップされて次のプロバイダーへ進みます。
 
 ## Apple Intelligence

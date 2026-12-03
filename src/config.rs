@@ -16,7 +16,7 @@ use crate::git::GitService;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModelsConfig {
     /// Antigravity CLI (`agy`) の `--model` に渡すモデル名。
-    /// 表示名(例: "GPT-OSS 120B (Medium)")と slug(例: "gpt-oss-120b-medium")の
+    /// 表示名(例: "Gemini 4 Hydrogen (Low)")と slug(例: "gemini-4-hydrogen-low")の
     /// どちらでも受理される。`agy models` がどちらを出力するかは agy のバージョンで
     /// 変わる(1.0.x = 表示名 / 1.1.10 = slug)ので、どちらか一方だけが正しいと
     /// 仮定しないこと。未知の名前を agy が拒否した場合は同梱の既定値で再試行する。
@@ -35,33 +35,13 @@ pub struct ModelsConfig {
     pub grok: String,
 }
 
-/// Antigravity CLI (`agy`) のデフォルトモデル。
-///
-/// agy 1.1.10 で print mode に `--output-format json` が追加され、1 リクエストごとの
-/// `usage` (input_tokens 等) が取れるようになったため、Codex と同じ実測比較が可能になった
-/// (それ以前は機械可読な使用量出力が無く、公開価格による比較に頼っていた)。
-/// 2026-08-04 (JST) に固定プロンプト `Reply ok.` で実測: gpt-oss-120b-medium = 13680 が最小で、
-/// 次点 gemini-3.5-flash-medium = 16994 に約 19% の差をつけたため既定として維持する。
-/// 詳細な計測値と候補一覧は AGENTS.md の "Default Antigravity (`agy`) model note" を参照。
-/// 表示名・slug のどちらでも受理される。空文字列にすれば agy 自身の既定に委ねられる。
+/// 同梱モデルの選定・定期点検手順は AGENTS.md を参照。
 fn default_antigravity_model() -> String {
-    "GPT-OSS 120B (Medium)".to_string()
+    "gemini-4-hydrogen-low".to_string()
 }
 
-/// Codex CLI のデフォルトモデル。
-///
-/// 2026-09-17 (JST) 更新。それまでの `gpt-5.4-mini` は Codex のモデル一覧から消え、
-/// 指定すると HTTP 400 (`The 'gpt-5.4-mini' model is not supported when using Codex
-/// with a ChatGPT account.`) で必ず失敗するようになっていた。失敗はクールダウン扱い
-/// なので、既定のままだと codex ステップが常に落ちてチェーンから外れる。
-/// `codex debug models` の候補 (visibility=list / supported_in_api / medium 対応) を
-/// 固定プロンプト `Reply ok.` で実測した結果、`gpt-5.6-luna` = 19609 が最小
-/// (gpt-5.5 = 20181、gpt-5.6-sol / gpt-5.6-terra = 21174、gpt-6-astra = 22035)。
-/// 2 回の測定で完全に同値、いずれも `ok` を返し tool call なし。
-/// CLI 側の説明も "Fast and affordable agentic coding model" で、コミットメッセージ
-/// 生成という軽量用途と一致する。詳細は AGENTS.md の "Default Codex model note" を参照。
 fn default_codex_model() -> String {
-    "gpt-5.6-luna".to_string()
+    "gpt-6-luna".to_string()
 }
 
 fn default_claude_model() -> String {
@@ -69,15 +49,11 @@ fn default_claude_model() -> String {
 }
 
 fn default_opencode_model() -> String {
-    String::new()
+    "opencode/deepseek-v4.1-flash-free".to_string()
 }
 
-/// Grok CLI のデフォルトモデル。
-///
-/// 利用できるモデルは Grok CLI のバージョンとアカウントで変わる。空文字列にして
-/// `-m` を省略し、Grok CLI 自身の既定モデルに委ねる。
 fn default_grok_model() -> String {
-    String::new()
+    "grok-4.5".to_string()
 }
 
 impl Default for ModelsConfig {
@@ -924,6 +900,9 @@ impl Config {
 
     /// init コマンド用のデフォルト設定ファイル内容を生成
     pub fn default_config_content() -> String {
+        let claude_model = default_claude_model();
+        let opencode_model = default_opencode_model();
+        let grok_model = default_grok_model();
         let codex_model = default_codex_model();
         let antigravity_model = default_antigravity_model();
         let providers = if cfg!(all(target_os = "macos", feature = "apple-ai")) {
@@ -980,9 +959,9 @@ codex_reasoning_effort = "low"
 [models]
 antigravity = "{antigravity_model}"
 codex = "{codex_model}"
-claude = "haiku"
-opencode = ""
-grok = ""
+claude = "{claude_model}"
+opencode = "{opencode_model}"
+grok = "{grok_model}"
 
 # プレフィックススクリプト（上から順に実行し、最初の一致を使用）
 # スクリプト引数: remote_url, branch_name
@@ -1004,10 +983,10 @@ grok = ""
 # env(CODEX_HOME 等の環境変数)を指定できる。同じプロバイダを別モデル・別アカウントで
 # 複数回並べると、それぞれ独立にフォールバック & クールダウンされる。
 # providers = [
-#   {{ provider = "codex", model = "gpt-5.6-luna", env = {{ CODEX_HOME = "~/.codex" }} }},
-#   {{ provider = "codex", model = "gpt-5.6-luna", env = {{ CODEX_HOME = "~/.codex-work" }} }},
-#   {{ provider = "antigravity", model = "Gemini 3.8 Flash (Low)" }},
-#   {{ provider = "antigravity", model = "GPT-OSS 120B (Medium)" }},
+#   {{ provider = "codex", model = "{codex_model}", env = {{ CODEX_HOME = "~/.codex" }} }},
+#   {{ provider = "codex", model = "{codex_model}", env = {{ CODEX_HOME = "~/.codex-work" }} }},
+#   {{ provider = "antigravity", model = "{antigravity_model}" }},
+#   {{ provider = "antigravity", model = "<agy models で確認した別のモデル>" }},
 #   "claude",
 # ]
 # アカウント切替は env での CODEX_HOME / CLAUDE_CONFIG_DIR 明示を推奨。git-sc が
@@ -1043,9 +1022,9 @@ grok = ""
 #      env = {{ CODEX_HOME = "~/.codex-home" }} }},
 #   {{ provider = "claude", ai_usage_profile = "Work",
 #      env = {{ CLAUDE_CONFIG_DIR = "~/.claude" }} }},
-#   {{ provider = "antigravity", model = "GPT-OSS 120B (Medium)",
+#   {{ provider = "antigravity", model = "<agy models で確認した別のモデル>",
 #      ai_usage_group = "Claude&GPT" }},   # Gemini 系が枯れてもこの系統は使える
-#   {{ provider = "antigravity", model = "Gemini 3.8 Flash (Low)",
+#   {{ provider = "antigravity", model = "{antigravity_model}",
 #      ai_usage_group = "Gemini" }},
 #   "opencode",  # profile 未指定は auto-select (最も残量が多い account を採用)
 # ]
@@ -1223,19 +1202,17 @@ codex_reasoning_effort = "high"
     fn test_default_models_config() {
         let models = ModelsConfig::default();
 
-        // antigravity のデフォルトは agy 提供モデル中もっとも単価が安い GPT-OSS 120B。
         assert_eq!(models.antigravity, default_antigravity_model());
         assert_eq!(models.codex, default_codex_model());
         assert_eq!(models.claude, "haiku");
-        assert_eq!(models.opencode, "");
+        assert_eq!(models.opencode, "opencode/deepseek-v4.1-flash-free");
+        assert_eq!(models.grok, "grok-4.5");
     }
 
     #[test]
     fn test_default_codex_model_uses_current_default() {
-        // codex debug models で medium reasoning 対応モデルの入力トークンを比較し、
-        // 最小の入力トークン数だった現在の既定モデルを固定する。
-        assert_eq!(default_codex_model(), "gpt-5.6-luna");
-        assert_eq!(Config::default().models.codex, "gpt-5.6-luna");
+        assert_eq!(default_codex_model(), "gpt-6-luna");
+        assert_eq!(Config::default().models.codex, "gpt-6-luna");
     }
 
     #[test]
@@ -1617,7 +1594,7 @@ language = "Japanese"
         assert_eq!(global.models.claude, "opus");
         // 変更されていないモデルはデフォルトのまま
         assert_eq!(global.models.codex, default_codex_model());
-        assert_eq!(global.models.opencode, "");
+        assert_eq!(global.models.opencode, default_opencode_model());
     }
 
     #[test]
@@ -1902,7 +1879,7 @@ unknown_field = "some_value"
     #[test]
     fn test_merge_with_opencode_model_override() {
         let mut global = Config::default();
-        assert_eq!(global.models.opencode, "");
+        assert_eq!(global.models.opencode, default_opencode_model());
 
         let project = Config {
             models: ModelsConfig {
@@ -2798,8 +2775,8 @@ max_total_mb = 1
 
         assert_eq!(config.models.antigravity, default_antigravity_model());
         assert_eq!(config.models.codex, default_codex_model());
-        assert!(content.contains(r#"antigravity = "GPT-OSS 120B (Medium)""#));
-        assert!(content.contains(r#"codex = "gpt-5.6-luna""#));
+        assert!(content.contains(r#"antigravity = "gemini-4-hydrogen-low""#));
+        assert!(content.contains(r#"codex = "gpt-6-luna""#));
         assert_eq!(config.models.claude, default_claude_model());
         assert_eq!(config.models.opencode, default_opencode_model());
     }
@@ -2819,22 +2796,19 @@ max_total_mb = 1
     ];
 
     #[test]
-    fn test_readme_examples_use_current_codex_default_model() {
-        // README と docs/configuration の設定例もコード上の既定モデルと同じ値を示す必要がある。
-        let expected = format!(r#"codex = "{}""#, default_codex_model());
-
-        for (name, text) in CONFIG_EXAMPLE_DOCS {
-            assert!(text.contains(&expected), "{name} に {expected} が無い");
-        }
-    }
-
-    #[test]
-    fn test_readme_examples_use_current_antigravity_default_model() {
-        // README と docs/configuration の設定例も Antigravity の既定モデルと同期させる。
-        let expected = format!(r#"antigravity = "{}""#, default_antigravity_model());
-
-        for (name, text) in CONFIG_EXAMPLE_DOCS {
-            assert!(text.contains(&expected), "{name} に {expected} が無い");
+    fn test_readme_examples_use_all_bundled_models() {
+        let models = ModelsConfig::default();
+        for (provider, model) in [
+            ("antigravity", models.antigravity),
+            ("codex", models.codex),
+            ("claude", models.claude),
+            ("opencode", models.opencode),
+            ("grok", models.grok),
+        ] {
+            let expected = format!(r#"{provider} = "{model}""#);
+            for (name, text) in CONFIG_EXAMPLE_DOCS {
+                assert!(text.contains(&expected), "{name} に {expected} が無い");
+            }
         }
     }
 

@@ -2523,14 +2523,13 @@ mod tests {
             5
         };
         assert_eq!(service.steps.len(), expected_len);
-        // antigravity のデフォルトは GPT-OSS 120B (Medium)
         assert_eq!(
             service.models.antigravity,
             Config::default().models.antigravity
         );
         assert_eq!(service.models.codex, Config::default().models.codex);
         assert_eq!(service.models.claude, "haiku");
-        assert_eq!(service.models.opencode, "");
+        assert_eq!(service.models.opencode, Config::default().models.opencode);
         assert_eq!(service.timeout_seconds, 60);
     }
 
@@ -2690,7 +2689,7 @@ mod tests {
         );
         assert!(cmd.contains("-p 'test prompt'"));
         // AiService::new() のデフォルトモデルが --model として付与される
-        assert!(cmd.contains("--model 'GPT-OSS 120B (Medium)'"));
+        assert!(cmd.contains("--model 'gemini-4-hydrogen-low'"));
         assert!(!cmd.contains("--debug"));
     }
 
@@ -2726,7 +2725,6 @@ mod tests {
 
     #[test]
     fn test_format_command_for_debug_opencode() {
-        // デフォルトは空モデルなので -m なし
         let service = AiService::new();
         let temp_path = std::path::Path::new("/tmp/git-sc-prompt-12345.txt");
         let cmd = service.format_command_for_debug(
@@ -2737,7 +2735,7 @@ mod tests {
             Some(temp_path),
         );
         assert!(cmd.contains("opencode run"));
-        assert!(!cmd.contains("-m"));
+        assert!(cmd.contains("-m 'opencode/deepseek-v4.1-flash-free'"));
         assert!(cmd.contains("-f '/tmp/git-sc-prompt-12345.txt'"));
     }
 
@@ -2774,7 +2772,6 @@ mod tests {
 
     #[test]
     fn test_format_command_for_debug_grok() {
-        // grok はデフォルトで空モデルなので -m なし。副作用抑制フラグ一式が付与される。
         let service = AiService::new();
         let temp_path = std::path::Path::new("/tmp/git-sc-prompt-grok.txt");
         let cmd = service.format_command_for_debug(
@@ -2793,7 +2790,7 @@ mod tests {
         assert!(cmd.contains("--max-turns 1"));
         assert!(cmd.contains("--verbatim"));
         assert!(cmd.contains("--prompt-file '/tmp/git-sc-prompt-grok.txt'"));
-        assert!(!cmd.contains(" -m "), "モデル空なら -m は付けない: {}", cmd);
+        assert!(cmd.contains("-m 'grok-4.5'"));
     }
 
     #[test]
