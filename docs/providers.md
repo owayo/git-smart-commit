@@ -2,6 +2,10 @@
 
 How git-sc launches the providers that need special handling, and what changes per platform. Which providers run, in what order, and with which model or account is set in [configuration.md](configuration.md).
 
+## Claude Code
+
+git-sc requests a single turn and reads the message from Claude's successful JSON result. The default launcher passes a temporary settings file with `disableAllHooks` so a user Stop hook cannot start another turn. When you set a custom `command`, git-sc passes `--safe-mode` to preserve any `--settings` supplied by your wrapper. This mode also skips user customizations such as plugins and project instructions. Managed hooks still apply. Wrappers must forward the arguments and return Claude's JSON on stdout.
+
 ## OpenCode
 
 If OpenCode reports `Transport: ECONNREFUSED` before returning a message, git-sc retries once with `--standalone` to start a private OpenCode server. If `command` already specifies `--server`, `--attach`, or `--standalone`, git-sc uses the selected connection mode for the entire call.

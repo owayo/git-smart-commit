@@ -667,6 +667,42 @@ Instructions:
         }
     }
 
+    /// 整形後に残った説明文を、先頭行だけ抜き出して件名にしない。
+    pub(super) fn message_format_violation(message: &str, with_body: bool) -> Option<&'static str> {
+        let mut lines = message.trim().lines();
+        let subject = lines.next()?.trim();
+        if !with_body && lines.next().is_some() {
+            return Some("multiline");
+        }
+        let lower = subject.to_ascii_lowercase();
+        if ["api error:", "error:", "fatal:"]
+            .iter()
+            .any(|prefix| lower.starts_with(prefix))
+        {
+            return Some("diagnostic");
+        }
+        if subject.ends_with(['.', '。', '!', '！', '?', '？', ':', '：']) {
+            return Some("punctuation");
+        }
+        if ["です", "ます", "ません", "ました", "した", "ください"]
+            .iter()
+            .any(|ending| subject.ends_with(ending))
+        {
+            return Some("sentence-ending");
+        }
+        // #123、--option、*.rs などは通常の件名にも現れる。
+        let marker = subject.split_whitespace().next().unwrap_or("");
+        let heading = (1..=6).contains(&marker.len()) && marker.bytes().all(|b| b == b'#');
+        static INLINE_MARKDOWN: std::sync::LazyLock<regex::Regex> =
+            std::sync::LazyLock::new(|| {
+                regex::Regex::new(r"\*\*[^*/\s](?:[^*\r\n]*[^*/\s])?\*\*|`[^`\r\n]+`").unwrap()
+            });
+        if heading || matches!(marker, "-" | "*" | "+" | ">") || INLINE_MARKDOWN.is_match(subject) {
+            return Some("markdown");
+        }
+        None
+    }
+
     /// 件名と本文の間に空行があることを保証する
     pub(super) fn ensure_body_separator(message: &str) -> String {
         let lines: Vec<&str> = message.lines().collect();

@@ -205,9 +205,14 @@ fn test_hash_prefixed_message_survives_strip_cleanup(
     commit_change(&dir, "second\n", "second commit");
     commit_change(&dir, "third\n", "third commit");
     let path = setup_fake_opencode_path(&dir);
+    let response = if with_body {
+        "<commit>#123 fix login\n\n# Keep this explanation\n- details</commit>"
+    } else {
+        "<commit>#123 fix login</commit>"
+    };
     std::fs::write(
         dir.path().join("fake-bin/opencode"),
-        "#!/bin/sh\nprintf '<commit>#123 fix login\\n\\n# Keep this explanation\\n- details</commit>\\n'\n",
+        format!("#!/bin/sh\nprintf '%s\\n' '{response}'\n"),
     )
     .unwrap();
     let config = std::process::Command::new("git")
@@ -700,6 +705,114 @@ fn test_each_mode_reports_outcome_in_its_own_wording() {
 #[cfg(unix)]
 fn read_provider_state(home: &std::path::Path) -> String {
     std::fs::read_to_string(home.join(".config/git-sc/.providers-state")).unwrap_or_default()
+}
+
+#[rstest::rstest]
+#[case("変更を確認\nこのまま進めます", false, "multiline")]
+#[case("fix: 入力を確認。", true, "punctuation")]
+#[case("入力を確認しました", false, "sentence-ending")]
+#[case("API Error: request failed", false, "diagnostic")]
+#[case("**変更点**", false, "markdown")]
+#[case("- 入力を確認", true, "markdown")]
+#[cfg(unix)]
+fn test_invalid_provider_message_falls_back(
+    #[case] reply: &str,
+    #[case] with_body: bool,
+    #[case] finding: &str,
+) {
+    let dir = setup_git_repo_with_commit();
+    let path = setup_fake_opencode_path(&dir);
+    let config_dir = enable_dev_log_with_opencode(dir.path());
+    std::fs::write(
+        dir.path().join(".git-sc"),
+        r#"providers = ["claude", "opencode"]"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("fake-bin/claude"),
+        r#"#!/bin/sh
+cat >/dev/null
+printf '%s\n' "$@" > args.txt
+while [ "$#" -gt 1 ]; do
+    if [ "$1" = "--settings" ]; then cp "$2" observed.json; fi
+    shift
+done
+cat reply.txt
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(
+        dir.path().join("fake-bin/claude"),
+        std::fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    let result = serde_json::json!([
+        {"type": "system", "subtype": "init"},
+        {"type": "result", "subtype": "success", "is_error": false, "result": reply},
+    ]);
+    std::fs::write(dir.path().join("reply.txt"), result.to_string()).unwrap();
+
+    let mut cmd = git_sc!();
+    if with_body {
+        cmd.arg("--body");
+    }
+    cmd.args(["--generate-for", "HEAD"])
+        .env("PATH", path)
+        .env("HOME", dir.path())
+        .env("XDG_CONFIG_HOME", dir.path())
+        .current_dir(dir.path())
+        .assert()
+        .success()
+        .stdout("feat: quiet integration test\n");
+
+    let record = read_single_dev_log(&config_dir);
+    let attempts = record["attempts"].as_array().unwrap();
+    assert_eq!(attempts.len(), 2);
+    assert_eq!(attempts[0]["provider"], "claude");
+    assert_eq!(attempts[0]["decision"], "fallback");
+    assert_eq!(attempts[0]["raw_stdout"], reply);
+    assert_eq!(attempts[0]["findings"], serde_json::json!([finding]));
+    assert_eq!(attempts[1]["provider"], "opencode");
+    assert_eq!(attempts[1]["decision"], "accepted");
+    let settings: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.path().join("observed.json")).unwrap()).unwrap();
+    assert_eq!(settings, serde_json::json!({"disableAllHooks": true}));
+    let args = std::fs::read_to_string(dir.path().join("args.txt")).unwrap();
+    assert!(args.contains("--max-turns\n1\n--output-format\njson\n"));
+}
+
+#[rstest::rstest]
+#[case(r#"{"type":"result","subtype":"success","is_error":true,"result":"API request failed"}"#)]
+#[case(r#"{"type":"result","subtype":"error_during_execution","is_error":false,"errors":["Request failed"]}"#)]
+#[case("API Error: request failed")]
+#[cfg(unix)]
+fn test_claude_error_with_zero_exit_cannot_commit(#[case] stdout: &str) {
+    let dir = setup_git_repo_with_commit();
+    let before = head_hash(&dir);
+    stage_change(&dir, "changed\n");
+    std::fs::write(
+        dir.path().join(".git-sc"),
+        r#"providers = [{ provider = "claude", command = ["sh", "reply.sh", "--settings=account.json"] }]"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("reply.sh"),
+        "cat >/dev/null\nprintf '%s\\n' \"$@\" > args.txt\ncat reply.txt\n",
+    )
+    .unwrap();
+    std::fs::write(dir.path().join("reply.txt"), stdout).unwrap();
+    git_sc!()
+        .arg("--yes")
+        .env("HOME", dir.path())
+        .env("XDG_CONFIG_HOME", dir.path())
+        .current_dir(dir.path())
+        .assert()
+        .failure();
+    assert_eq!(head_hash(&dir), before);
+    let args = std::fs::read_to_string(dir.path().join("args.txt")).unwrap();
+    assert!(args.lines().any(|arg| arg == "--safe-mode"));
+    assert!(args.lines().any(|arg| arg == "--settings=account.json"));
+    assert!(!args.lines().any(|arg| arg == "--settings"));
 }
 
 /// 正常終了した空応答は 1 回の外れなので、そのステップをクールダウンに入れない。

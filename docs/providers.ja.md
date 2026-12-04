@@ -2,6 +2,10 @@
 
 特別な扱いが要るプロバイダーを git-sc がどう起動するか、プラットフォームによって何が変わるかをまとめています。どのプロバイダーをどの順に、どのモデルやアカウントで使うかは [configuration.ja.md](configuration.ja.md) で設定します。
 
+## Claude Code
+
+git-sc は生成を 1 ターンに制限し、Claude が成功を返した JSON からメッセージを読み取ります。通常は `disableAllHooks` を指定した一時設定ファイルを子プロセスに渡し、利用者の Stop フックによる追加応答を防ぎます。`command` を指定した場合は、ラッパーの `--settings` を引き継ぐために `--safe-mode` を使います。このモードでは利用者のプラグインやプロジェクトの指示も読み込みません。管理者が定めたフックは引き続き適用されます。ラッパーは引数を Claude に渡し、Claude の JSON を標準出力に返してください。
+
 ## OpenCode
 
 メッセージを受け取る前に OpenCode が `Transport: ECONNREFUSED` を返した場合、git-sc は `--standalone` を付けて専用の OpenCode サーバーで 1 回再試行します。`command` に `--server`、`--attach`、`--standalone` のいずれかを指定した場合は、その接続方法を使います。

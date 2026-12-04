@@ -178,8 +178,17 @@ impl AiService {
                 )
             }
             AiProvider::Claude => {
+                let hook_option = temp_file_path.map_or_else(
+                    || "--safe-mode".to_string(),
+                    |path| {
+                        format!(
+                            "--settings '{}'",
+                            path.display().to_string().replace('\'', "'\\''")
+                        )
+                    },
+                );
                 format!(
-                    "echo '{}' | {env_prefix}{bin}{fixed_args}{model_arg} -p",
+                    "echo '{}' | {env_prefix}{bin}{fixed_args}{model_arg} {hook_option} --max-turns 1 --output-format json -p",
                     escaped_prompt
                 )
             }
@@ -263,6 +272,10 @@ impl AiService {
                 }))?;
                 // Rust は .cmd / .bat を cmd.exe で起動し、スクリプトのパスを引用する。
                 (Command::new(path), via_shell)
+            } else if matches!(provider, AiProvider::Claude)
+                && let Some((path, false)) = Self::windows_launchers(bin, step).next()
+            {
+                (Command::new(path), false)
             } else {
                 let mut cmd = Command::new("cmd");
                 cmd.args(["/C", bin]);
@@ -323,7 +336,12 @@ impl AiService {
                 if !model.is_empty() {
                     cmd.args(["--model", model]);
                 }
-                cmd.arg("-p");
+                if let Some(settings) = temp_file {
+                    cmd.arg("--settings").arg(settings.path());
+                } else {
+                    cmd.arg("--safe-mode");
+                }
+                cmd.args(["--max-turns", "1", "--output-format", "json", "-p"]);
                 true
             }
             AiProvider::Opencode => {
