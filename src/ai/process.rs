@@ -21,6 +21,18 @@ use crate::subprocess::wait_for_process;
 use super::prompt::CleanedResponse;
 use super::service::{AiProvider, AiService, CapturedOutput};
 
+#[derive(serde::Deserialize)]
+struct ClaudeResult {
+    #[serde(rename = "type")]
+    kind: String,
+    subtype: String,
+    is_error: bool,
+    result: Option<String>,
+    #[serde(default)]
+    errors: Vec<String>,
+    stop_reason: Option<String>,
+}
+
 /// EOF を待たずに期限までに読めたデータを取り出せるよう、行を共有バッファに蓄積する。
 /// バッファが回収されたら、次の読み取りでスレッドを終了する。
 fn read_output(
@@ -257,7 +269,10 @@ impl AiService {
         // 生成ログ用のバッファへ写す(呼び出し側は `?` で即座に伝播するため、
         // ここで埋めないとタイムアウトした試行の生出力が丸ごと失われる)。
         if let Some(captured) = captured {
-            captured.stdout = stdout_str.clone();
+            // Claude の JSON にはセッション情報や会話履歴も入る。ログには解析後の応答だけを残す。
+            if !matches!(provider, AiProvider::Claude) {
+                captured.stdout = stdout_str.clone();
+            }
             captured.stderr = stderr_str.clone();
         }
 
@@ -346,7 +361,11 @@ impl AiService {
         stdout_str: &str,
         stderr_str: &str,
     ) -> Result<String, AppError> {
-        Self::process_provider_output_detailed(provider, exit_status, stdout_str, stderr_str)
+        let mut output = CapturedOutput {
+            stdout: stdout_str.into(),
+            stderr: stderr_str.into(),
+        };
+        Self::process_provider_output_detailed(provider, exit_status, &mut output)
             .map(|cleaned| cleaned.message)
     }
 
@@ -354,27 +373,16 @@ impl AiService {
     pub(super) fn process_provider_output_detailed(
         provider: &AiProvider,
         exit_status: ExitStatus,
-        stdout_str: &str,
-        stderr_str: &str,
+        output: &mut CapturedOutput,
     ) -> Result<CleanedResponse, AppError> {
-        if !exit_status.success() {
-            let error_msg = Self::extract_error(stderr_str, provider);
-            // Claude Code はエラーメッセージを stdout に出力することがあるため、
-            // stderr が空（ジェネリックフォールバック）の場合は stdout も確認する
-            if matches!(provider, AiProvider::Claude) && !stdout_str.trim().is_empty() {
-                let stderr_fallback = Self::extract_error("", provider);
-                if error_msg == stderr_fallback {
-                    return Err(Self::classify_cli_error(
-                        stdout_str
-                            .lines()
-                            .find(|l| !l.trim().is_empty())
-                            .unwrap_or(&error_msg)
-                            .trim()
-                            .to_string(),
-                    ));
-                }
-            }
-            return Err(Self::classify_cli_error(error_msg));
+        let stderr_str = &output.stderr;
+        if matches!(provider, AiProvider::Claude) {
+            let json = std::mem::take(&mut output.stdout);
+            output.stdout = Self::claude_result_text(exit_status, &json, stderr_str)?;
+        } else if !exit_status.success() {
+            return Err(Self::classify_cli_error(Self::extract_error(
+                stderr_str, provider,
+            )));
         }
 
         // exit code が 0 でも stderr にエラーがあれば失敗扱い
@@ -390,7 +398,7 @@ impl AiService {
             }
         }
 
-        let cleaned = Self::clean_message_detailed(stdout_str.trim());
+        let cleaned = Self::clean_message_detailed(output.stdout.trim());
         let message = cleaned.message;
 
         if message.is_empty() {
@@ -416,6 +424,71 @@ impl AiService {
             message,
             envelope_tag: cleaned.envelope_tag,
         })
+    }
+
+    /// 起動時のエラーは平文で返ることがある。正常終了時は JSON の結果だけを採用する。
+    fn claude_result_text(
+        status: ExitStatus,
+        stdout: &str,
+        stderr: &str,
+    ) -> Result<String, AppError> {
+        let stdout = stdout.trim();
+        // --verbose と json を併用した場合はイベント配列の末尾に結果が入る。
+        let reply = serde_json::from_str::<serde_json::Value>(stdout)
+            .ok()
+            .and_then(|json| match json {
+                serde_json::Value::Array(mut events) => events.pop(),
+                result => Some(result),
+            })
+            .and_then(|json| serde_json::from_value::<ClaudeResult>(json).ok());
+        if let Some(reply) = reply {
+            if reply.kind != "result" {
+                return Err(AppError::AiProviderError(
+                    "Claude returned an unexpected JSON response".into(),
+                ));
+            }
+            if reply.stop_reason.as_deref() == Some("refusal") {
+                return Err(AppError::AiProviderInputError(
+                    "Claude declined to generate a message".into(),
+                ));
+            }
+            if reply.stop_reason.as_deref() == Some("max_tokens") {
+                return Err(AppError::AiProviderInputError(
+                    "Claude reached its output token limit".into(),
+                ));
+            }
+            if reply.is_error || reply.subtype != "success" {
+                let detail = reply
+                    .errors
+                    .iter()
+                    .find(|s| !s.trim().is_empty())
+                    .or(reply.result.as_ref())
+                    .map_or(reply.subtype.as_str(), String::as_str);
+                return Err(Self::classify_cli_error(Self::extract_error(
+                    detail,
+                    &AiProvider::Claude,
+                )));
+            }
+            if status.success() {
+                return Ok(reply.result.unwrap_or_default());
+            }
+        } else if status.success() {
+            if stdout.is_empty() {
+                return Ok(String::new());
+            }
+            return Err(AppError::AiProviderError(
+                "Claude did not return a JSON result".into(),
+            ));
+        } else if stderr.trim().is_empty() && !stdout.starts_with(['{', '[']) {
+            return Err(Self::classify_cli_error(Self::extract_error(
+                stdout,
+                &AiProvider::Claude,
+            )));
+        }
+        Err(Self::classify_cli_error(Self::extract_error(
+            stderr,
+            &AiProvider::Claude,
+        )))
     }
 
     /// CLI の診断行だけを判定する。プロンプトや正常なコミット文は検索しない。

@@ -912,22 +912,20 @@ impl AiService {
                         message,
                         envelope_tag,
                     }) => {
-                        // --body 未指定時は1行目のみ使用（AIが複数行を返した場合の対策）
-                        let message = if !with_body {
-                            message.lines().next().unwrap_or("").trim().to_string()
-                        } else {
-                            message
-                        };
-                        if message.is_empty() {
+                        if let Some(reason) = Self::message_format_violation(&message, with_body) {
                             self.update_dev_log_attempt(
-                                None,
-                                vec!["empty".to_string()],
+                                Some(message),
+                                vec![reason.into()],
                                 "fallback",
                             );
-                            last_error = Some(AppError::AiProviderError(format!(
-                                "{} returned an empty first line",
-                                provider.name()
-                            )));
+                            let error = AppError::AiProviderError(format!(
+                                "{} returned an invalid commit message ({reason})",
+                                Self::step_label(&provider, step, model)
+                            ));
+                            if !silent {
+                                eprintln!("  {} {error}", "⚠".yellow());
+                            }
+                            last_error = Some(error);
                             break;
                         }
                         // 壊れた件名はコミットに使わない。AI CLI 自体は成功(exit 0)を
@@ -1111,10 +1109,16 @@ impl AiService {
         // `-p <PROMPT>` で長大な diff を渡すより堅牢(引数長制限や cmd.exe 経由の
         // メタ文字問題を回避)。TempFile の RAII ガードにより、どのパスで return しても
         // 自動クリーンアップされる。
-        let temp_file = if matches!(provider, AiProvider::Opencode | AiProvider::Grok) {
-            Some(TempFile::create_with_content(prompt.as_bytes())?)
-        } else {
-            None
+        let temp_file = match provider {
+            AiProvider::Opencode | AiProvider::Grok => {
+                Some(TempFile::create_with_content(prompt.as_bytes())?)
+            }
+            // ラッパー内部の --settings はここから見えない。二重指定でアカウント設定を
+            // 上書きしないよう、カスタム command には別の引数 (--safe-mode) を使う。
+            AiProvider::Claude if step.command.is_none() => Some(TempFile::create_with_content(
+                br#"{"disableAllHooks":true}"#,
+            )?),
+            _ => None,
         };
 
         // Codex CLI の標準出力は実行トランスクリプトを含むため、
@@ -1242,14 +1246,9 @@ impl AiService {
             stdout_str
         };
 
-        // 生成ログ用に生出力を控える(ログ無効時は捨てられるので複製しない)
-        if self.dev_log.is_some() {
-            captured.stdout = stdout_str.clone();
-            captured.stderr = stderr_str.clone();
-        }
-
-        // 出力を検証してメッセージを返す
-        Self::process_provider_output_detailed(provider, exit_status, &stdout_str, &stderr_str)
+        captured.stdout = stdout_str;
+        captured.stderr = stderr_str;
+        Self::process_provider_output_detailed(provider, exit_status, captured)
     }
 }
 
@@ -2086,6 +2085,17 @@ mod tests {
             AiService::subject_defect(subject),
             expected,
             "subject: {subject:?}"
+        );
+    }
+
+    #[rstest]
+    #[case("fix: handle API Error: request failed", false)]
+    #[case("fix: match **/src/**", false)]
+    #[case("#123 入力を検証\n\n- 終了コードを確認", true)]
+    fn test_valid_message_format(#[case] message: &str, #[case] with_body: bool) {
+        assert_eq!(
+            AiService::message_format_violation(message, with_body),
+            None
         );
     }
 
@@ -4354,7 +4364,7 @@ mod tests {
         let result = AiService::process_provider_output(
             &AiProvider::Claude,
             status,
-            "fix: resolve bug",
+            r#"{"type":"result","subtype":"success","is_error":false,"result":"fix: resolve bug"}"#,
             "error: debug log",
         );
         assert_eq!(result.unwrap(), "fix: resolve bug");
@@ -4555,7 +4565,7 @@ mod tests {
         let result = AiService::process_provider_output(
             &AiProvider::Claude,
             status,
-            "fix: correct null check",
+            r#"{"type":"result","subtype":"success","is_error":false,"result":"fix: correct null check"}"#,
             "error: prompt echo from claude",
         );
         assert!(
@@ -5305,7 +5315,7 @@ mod tests {
         let result = AiService::process_provider_output(
             &AiProvider::Claude,
             status,
-            "fix: resolve bug\n",
+            r#"{"type":"result","subtype":"success","is_error":false,"result":"fix: resolve bug\n"}"#,
             "error: debug output",
         );
         assert_eq!(result.unwrap(), "fix: resolve bug");
@@ -6111,7 +6121,11 @@ mod tests {
     /// 1 時間降格させると、健全なプロバイダーが 1 回の外れでチェーンから外れる。
     #[rstest]
     #[case(AiProvider::Claude, "", "")]
-    #[case(AiProvider::Claude, "<commit></commit>", "")]
+    #[case(
+        AiProvider::Claude,
+        r#"{"type":"result","subtype":"success","is_error":false,"result":"<commit></commit>"}"#,
+        ""
+    )]
     #[case(AiProvider::Opencode, "\"", "")]
     // stderr にヒントがある空応答(Codex はプロンプトを stderr にエコーする)
     #[case(AiProvider::Codex, "", "Reading prompt from stdin...")]
