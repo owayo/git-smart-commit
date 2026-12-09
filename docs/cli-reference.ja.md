@@ -73,7 +73,7 @@ git-sc のすべてのコマンドとオプション、履歴を書き換える�
 
 | オプション | 短縮 | 説明 |
 |-----------|------|------|
-| `--provider` | `-p` | AI プロバイダーを指定（`antigravity`、`codex`、`claude`、`opencode`、`grok`、`apple-intelligence`）。旧名 `gemini` も後方互換のため `antigravity` として受理 |
+| `--provider` | `-p` | AI プロバイダーを指定（`openai-api`、`claude-api`、`antigravity`、`codex`、`claude`、`opencode`、`grok`、`apple-intelligence`）。旧名 `gemini` も後方互換のため `antigravity` として受理 |
 | `--lang` | `-l` | コミットメッセージの言語を上書き |
 
 ### デバッグ・情報

@@ -129,7 +129,7 @@ impl App {
         if let Some(ref provider_name) = cli.provider {
             let provider = AiProvider::from_str(provider_name).ok_or_else(|| {
                 AppError::InvalidArgument(format!(
-                    "Unknown provider '{}'. Valid providers: antigravity (alias: agy, gemini), codex, claude, opencode, grok, apple-intelligence",
+                    "Unknown provider '{}'. Valid providers: antigravity (alias: agy, gemini), codex, claude, opencode, grok, apple-intelligence, openai-api, claude-api",
                     provider_name
                 ))
             })?;
@@ -201,6 +201,9 @@ impl App {
             if let Some(model) = &step.model {
                 line.push_str(&format!("  model={}", model));
             }
+            if let Some(effort) = &step.effort {
+                line.push_str(&format!("  effort={}", effort));
+            }
             if let Some(command) = &step.command {
                 line.push_str(&format!("  command={:?}", command));
             }
@@ -237,6 +240,10 @@ impl App {
             }
         ));
         emit(format!("  models.claude: {}", config.models.claude));
+        emit(format!("  models.openai_api: {}", config.models.openai_api));
+        emit(format!("  models.claude_api: {}", config.models.claude_api));
+        emit(format!("  openai_api_effort: {}", config.openai_api_effort));
+        emit(format!("  claude_api_effort: {}", config.claude_api_effort));
         // grok モデルは grok の `-m` に渡される。空文字列なら grok 既定に委ねる。
         emit(format!(
             "  models.grok: {}",

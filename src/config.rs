@@ -33,6 +33,10 @@ pub struct ModelsConfig {
     /// をそのまま指定する。空文字列なら `-m` を省略し grok 自身の既定モデルに委ねる。
     #[serde(default = "default_grok_model")]
     pub grok: String,
+    #[serde(default = "default_openai_api_model")]
+    pub openai_api: String,
+    #[serde(default = "default_claude_api_model")]
+    pub claude_api: String,
 }
 
 /// 同梱モデルの選定・定期点検手順は AGENTS.md を参照。
@@ -56,6 +60,17 @@ fn default_grok_model() -> String {
     "grok-4.5".to_string()
 }
 
+pub(crate) const OPENAI_API_MODEL: &str = "gpt-6-luna";
+pub(crate) const CLAUDE_API_MODEL: &str = "claude-haiku-5-5";
+
+fn default_openai_api_model() -> String {
+    OPENAI_API_MODEL.to_string()
+}
+
+fn default_claude_api_model() -> String {
+    CLAUDE_API_MODEL.to_string()
+}
+
 impl Default for ModelsConfig {
     fn default() -> Self {
         Self {
@@ -64,6 +79,8 @@ impl Default for ModelsConfig {
             claude: default_claude_model(),
             opencode: default_opencode_model(),
             grok: default_grok_model(),
+            openai_api: default_openai_api_model(),
+            claude_api: default_claude_api_model(),
         }
     }
 }
@@ -78,9 +95,12 @@ pub struct ProviderStep {
     /// 引数規約を決めるプロバイダー種別。"codex"/"antigravity"/"claude"/"opencode"/
     /// "apple-intelligence"、および後方互換エイリアス "gemini"/"agy" を受理する。
     pub provider: String,
-    /// このステップで使うモデル名。None/空なら [models].<provider> → 各 CLI 既定。
+    /// このステップで使うモデル名。None/空なら [models] のプロバイダー別設定を使用。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// API の effort をこのステップで上書きする。空文字列はリクエストから省略。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
     /// 実行バイナリと固定引数。先頭=バイナリ(ラッパースクリプトのパス可)、以降=常に渡す追加引数。
     /// None なら provider 既定バイナリ(codex/agy/claude/opencode)を使う。
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -117,6 +137,7 @@ impl ProviderStep {
         Self {
             provider: provider.into(),
             model: None,
+            effort: None,
             command: None,
             env: BTreeMap::new(),
             name: None,
@@ -141,6 +162,11 @@ impl ProviderStep {
             .as_deref()
             .filter(|m| !m.is_empty())
             .unwrap_or("");
+        if matches!(provider.as_str(), "openai-api" | "claude-api") {
+            // API ステップでは command/env を使わない。値も状態ファイルに書き込まない。
+            let effort = self.effort.as_deref().unwrap_or("");
+            return format!("{provider}\u{1f}{model}\u{1f}{effort}");
+        }
         // env は BTreeMap なのでキー昇順で順序が決定的(挿入順に依存しない)。
         let env_fp = self
             .env
@@ -193,6 +219,8 @@ impl<'de> Deserialize<'de> for ProviderStep {
             #[serde(default)]
             model: Option<String>,
             #[serde(default)]
+            effort: Option<String>,
+            #[serde(default)]
             command: Option<Vec<String>>,
             #[serde(default)]
             env: BTreeMap<String, String>,
@@ -224,6 +252,7 @@ impl<'de> Deserialize<'de> for ProviderStep {
                 Ok(ProviderStep {
                     provider: raw.provider,
                     model: raw.model.filter(|m| !m.is_empty()),
+                    effort: raw.effort,
                     command: raw.command.filter(|c| !c.is_empty()),
                     env: raw.env,
                     name: raw.name.filter(|n| !n.trim().is_empty()),
@@ -333,6 +362,8 @@ struct PartialModelsConfig {
     pub claude: Option<String>,
     pub opencode: Option<String>,
     pub grok: Option<String>,
+    pub openai_api: Option<String>,
+    pub claude_api: Option<String>,
 }
 
 /// `[ai_usage]` の部分読み込み用
@@ -382,6 +413,8 @@ struct PartialConfig {
     pub provider_timeout_seconds: Option<u64>,
     pub nano_buddy: Option<bool>,
     pub codex_reasoning_effort: Option<String>,
+    pub openai_api_effort: Option<String>,
+    pub claude_api_effort: Option<String>,
     pub ai_usage: Option<PartialAiUsageConfig>,
     /// `[dev_log]`。グローバル設定でのみ採用し、プロジェクト設定の値は捨てる
     /// (`merge_into` を参照)。
@@ -406,6 +439,8 @@ impl PartialConfig {
                 claude: self.models.claude.unwrap_or(defaults.models.claude),
                 opencode: self.models.opencode.unwrap_or(defaults.models.opencode),
                 grok: self.models.grok.unwrap_or(defaults.models.grok),
+                openai_api: self.models.openai_api.unwrap_or(defaults.models.openai_api),
+                claude_api: self.models.claude_api.unwrap_or(defaults.models.claude_api),
             },
             prefix_scripts: self.prefix_scripts.unwrap_or(defaults.prefix_scripts),
             prefix_rules: self.prefix_rules.unwrap_or(defaults.prefix_rules),
@@ -421,6 +456,8 @@ impl PartialConfig {
             codex_reasoning_effort: self
                 .codex_reasoning_effort
                 .unwrap_or(defaults.codex_reasoning_effort),
+            openai_api_effort: self.openai_api_effort.unwrap_or(defaults.openai_api_effort),
+            claude_api_effort: self.claude_api_effort.unwrap_or(defaults.claude_api_effort),
             ai_usage: self
                 .ai_usage
                 .map(|partial| partial.apply_to(AiUsageConfig::default()))
@@ -455,6 +492,12 @@ impl PartialConfig {
         if let Some(grok) = self.models.grok {
             config.models.grok = grok;
         }
+        if let Some(model) = self.models.openai_api {
+            config.models.openai_api = model;
+        }
+        if let Some(model) = self.models.claude_api {
+            config.models.claude_api = model;
+        }
         if let Some(scripts) = self.prefix_scripts
             && !scripts.is_empty()
         {
@@ -482,6 +525,12 @@ impl PartialConfig {
         }
         if let Some(effort) = self.codex_reasoning_effort {
             config.codex_reasoning_effort = effort;
+        }
+        if let Some(effort) = self.openai_api_effort {
+            config.openai_api_effort = effort;
+        }
+        if let Some(effort) = self.claude_api_effort {
+            config.claude_api_effort = effort;
         }
         // dev_log は意図的にマージしない。プロジェクトの `.git-sc` からログ出力を
         // 有効化したり出力先を差し替えたりできると、クローンしてきたリポジトリの設定に
@@ -684,6 +733,10 @@ pub struct Config {
     /// 空文字列の場合は `-c` 指定を省略し codex の既定値を使用
     #[serde(default = "default_codex_reasoning_effort")]
     pub codex_reasoning_effort: String,
+    #[serde(default)]
+    pub openai_api_effort: String,
+    #[serde(default)]
+    pub claude_api_effort: String,
     /// ai-usage --json 連携設定(省略時は連携無効)。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ai_usage: Option<AiUsageConfig>,
@@ -736,6 +789,8 @@ impl Default for Config {
             provider_timeout_seconds: default_provider_timeout_seconds(),
             nano_buddy: false,
             codex_reasoning_effort: default_codex_reasoning_effort(),
+            openai_api_effort: String::new(),
+            claude_api_effort: String::new(),
             ai_usage: None,
             dev_log: None,
         }
@@ -905,6 +960,8 @@ impl Config {
         let grok_model = default_grok_model();
         let codex_model = default_codex_model();
         let antigravity_model = default_antigravity_model();
+        let openai_api_model = default_openai_api_model();
+        let claude_api_model = default_claude_api_model();
         let providers = if cfg!(all(target_os = "macos", feature = "apple-ai")) {
             r#"providers = ["opencode", "grok", "antigravity", "codex", "claude", "apple-intelligence"]"#
         } else {
@@ -926,6 +983,8 @@ impl Config {
 
 # AI プロバイダーの優先順
 {apple_ai_available}
+# API で生成するには "openai-api" または "claude-api" を指定する。
+# キーは OPENAI_API_KEY / ANTHROPIC_API_KEY 環境変数に設定する。
 {providers}
 
 # コミットメッセージの言語
@@ -950,6 +1009,10 @@ provider_timeout_seconds = 60
 # 使用可能: "low", "medium", "high", "xhigh"（空文字列なら省略して codex 既定を使用）
 codex_reasoning_effort = "low"
 
+# API の effort。空文字列は省略してモデルの既定値を使用
+openai_api_effort = ""
+claude_api_effort = ""
+
 # 各プロバイダーのモデル設定
 # Antigravity CLI (`agy`) は `--model` に対応。`agy models` の表示名をそのまま指定する
 # (空文字列なら agy 既定モデルに委ねる)。旧 `gemini = "..."` キーは後方互換で
@@ -962,6 +1025,8 @@ codex = "{codex_model}"
 claude = "{claude_model}"
 opencode = "{opencode_model}"
 grok = "{grok_model}"
+openai_api = "{openai_api_model}"
+claude_api = "{claude_api_model}"
 
 # プレフィックススクリプト（上から順に実行し、最初の一致を使用）
 # スクリプト引数: remote_url, branch_name
@@ -1111,6 +1176,18 @@ impl Config {
         }
         if other.models.grok != ModelsConfig::default().grok {
             self.models.grok = other.models.grok;
+        }
+        if other.models.openai_api != default_openai_api_model() {
+            self.models.openai_api = other.models.openai_api;
+        }
+        if other.models.claude_api != default_claude_api_model() {
+            self.models.claude_api = other.models.claude_api;
+        }
+        if !other.openai_api_effort.is_empty() {
+            self.openai_api_effort = other.openai_api_effort;
+        }
+        if !other.claude_api_effort.is_empty() {
+            self.claude_api_effort = other.claude_api_effort;
         }
 
         // provider_cooldown_minutes: デフォルトでなければ上書き
@@ -2293,6 +2370,7 @@ gemini = "gemini-2.5-pro"
                 claude: "opus".to_string(),
                 opencode: "custom".to_string(),
                 grok: "grok-custom".to_string(),
+                ..Default::default()
             },
             prefix_scripts: vec![PrefixScriptConfig {
                 url_pattern: "github".to_string(),
@@ -2308,8 +2386,7 @@ gemini = "gemini-2.5-pro"
             provider_timeout_seconds: 120,
             nano_buddy: true,
             codex_reasoning_effort: "high".to_string(),
-            ai_usage: None,
-            dev_log: None,
+            ..Default::default()
         };
 
         // 空の TOML → 全フィールドが None の PartialConfig
@@ -2449,6 +2526,7 @@ prefix_type = "conventional"
                 claude: "old-claude".to_string(),
                 opencode: "old-opencode".to_string(),
                 grok: "old-grok".to_string(),
+                ..Default::default()
             },
             ..Default::default()
         };
@@ -2480,6 +2558,7 @@ gemini = "gemini-2.5-pro"
                 claude: "old-claude".to_string(),
                 opencode: "old-opencode".to_string(),
                 grok: "old-grok".to_string(),
+                ..Default::default()
             },
             ..Default::default()
         };
@@ -2779,6 +2858,52 @@ max_total_mb = 1
         assert!(content.contains(r#"codex = "gpt-6-luna""#));
         assert_eq!(config.models.claude, default_claude_model());
         assert_eq!(config.models.opencode, default_opencode_model());
+        assert_eq!(config.models.openai_api, OPENAI_API_MODEL);
+        assert_eq!(config.models.claude_api, CLAUDE_API_MODEL);
+    }
+
+    #[test]
+    fn api_models_and_effort_follow_project_and_step_overrides() {
+        let mut config = Config::from_str(
+            r#"
+openai_api_effort = "low"
+claude_api_effort = "medium"
+[models]
+openai_api = "openai-global"
+claude_api = "claude-global"
+"#,
+        )
+        .unwrap();
+        let project: PartialConfig = toml::from_str(
+            r#"
+providers = [{ provider = "openai-api", model = "openai-step", effort = "" }, "claude-api"]
+claude_api_effort = ""
+[models]
+claude_api = "claude-project"
+"#,
+        )
+        .unwrap();
+        project.merge_into(&mut config);
+
+        assert_eq!(config.models.openai_api, "openai-global");
+        assert_eq!(config.models.claude_api, "claude-project");
+        assert_eq!(config.openai_api_effort, "low");
+        assert!(config.claude_api_effort.is_empty());
+        assert_eq!(config.providers[0].model.as_deref(), Some("openai-step"));
+        assert_eq!(config.providers[0].effort.as_deref(), Some(""));
+        assert_eq!(config.providers[1].effort, None);
+    }
+
+    #[test]
+    fn api_cooldown_key_excludes_cli_environment() {
+        let config = Config::from_str(
+            r#"providers = [{ provider = "claude-api", env = { ANTHROPIC_API_KEY = "fixture-value" } }]"#,
+        )
+        .unwrap();
+        assert_eq!(
+            config.providers[0].cooldown_key(),
+            ProviderStep::from_provider("claude-api").cooldown_key()
+        );
     }
 
     /// 設定例を載せている文書。README には短い例、docs/configuration には全項目の例がある

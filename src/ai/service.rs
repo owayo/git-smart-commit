@@ -1,18 +1,18 @@
 use std::fs;
 use std::path::Path;
 use std::rc::Rc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use colored::Colorize;
 
-#[cfg(all(target_os = "macos", feature = "apple-ai"))]
-use std::time::Duration;
-
+use super::api::ApiProvider;
 #[cfg(all(target_os = "macos", feature = "apple-ai"))]
 use super::apple::{AppleOutcome, AppleRequest};
 use super::process::TempFile;
 use super::prompt::CleanedResponse;
-use crate::config::{Config, ModelsConfig, ProviderStep, canonical_provider_key};
+use crate::config::{
+    CLAUDE_API_MODEL, Config, ModelsConfig, OPENAI_API_MODEL, ProviderStep, canonical_provider_key,
+};
 #[cfg(all(target_os = "macos", feature = "apple-ai"))]
 use crate::devlog::TokenUsageRecord;
 use crate::devlog::{AttemptRecord, DevLog, Input};
@@ -30,6 +30,7 @@ pub enum AiProvider {
     /// Grok Build TUI (`grok`) を叩くエージェント CLI。
     Grok,
     AppleIntelligence,
+    Api(ApiProvider),
 }
 
 impl AiProvider {
@@ -41,6 +42,8 @@ impl AiProvider {
             Self::Opencode => &models.opencode,
             Self::Grok => &models.grok,
             Self::AppleIntelligence => "",
+            Self::Api(ApiProvider::OpenAi) => &models.openai_api,
+            Self::Api(ApiProvider::Claude) => &models.claude_api,
         }
     }
 
@@ -52,6 +55,7 @@ impl AiProvider {
             AiProvider::Opencode => "opencode",
             AiProvider::Grok => "Grok CLI",
             AiProvider::AppleIntelligence => "Apple Intelligence",
+            AiProvider::Api(provider) => provider.name(),
         }
     }
 
@@ -63,6 +67,7 @@ impl AiProvider {
             AiProvider::Opencode => "opencode",
             AiProvider::Grok => "grok",
             AiProvider::AppleIntelligence => "apple-ai",
+            AiProvider::Api(_) => unreachable!("API providers do not have a CLI command"),
         }
     }
 
@@ -75,6 +80,7 @@ impl AiProvider {
             AiProvider::Opencode => "opencode",
             AiProvider::Grok => "grok",
             AiProvider::AppleIntelligence => "apple-ai",
+            AiProvider::Api(provider) => provider.config_key(),
         }
     }
 
@@ -90,6 +96,8 @@ impl AiProvider {
             "opencode" => Some(AiProvider::Opencode),
             "grok" => Some(AiProvider::Grok),
             "apple-intelligence" | "apple_intelligence" => Some(AiProvider::AppleIntelligence),
+            "openai-api" => Some(AiProvider::Api(ApiProvider::OpenAi)),
+            "claude-api" => Some(AiProvider::Api(ApiProvider::Claude)),
             _ => None,
         }
     }
@@ -117,6 +125,8 @@ pub struct AiService {
     language: String,
     pub(super) models: ModelsConfig,
     pub(super) codex_reasoning_effort: String,
+    openai_api_effort: String,
+    claude_api_effort: String,
     pub(super) timeout_seconds: u64,
     pub(super) debug: bool,
     /// デバッグ出力を stdout ではなく stderr へ流すか。
@@ -207,6 +217,8 @@ impl AiService {
             language: config.language.clone(),
             models: config.models.clone(),
             codex_reasoning_effort: config.codex_reasoning_effort.clone(),
+            openai_api_effort: config.openai_api_effort.clone(),
+            claude_api_effort: config.claude_api_effort.clone(),
             timeout_seconds: config.provider_timeout_seconds,
             debug: false,
             debug_to_stderr: false,
@@ -233,7 +245,14 @@ impl AiService {
         let Some(cfg) = usage_cfg else {
             return (steps, Vec::new(), false);
         };
-        if !cfg.enabled {
+        if !cfg.enabled
+            || steps.iter().all(|step| {
+                matches!(
+                    AiProvider::from_str(&step.provider),
+                    Some(AiProvider::Api(_))
+                )
+            })
+        {
             return (steps, Vec::new(), false);
         }
 
@@ -267,6 +286,13 @@ impl AiService {
         let input_len = steps.len();
         let mut kept = Vec::with_capacity(input_len);
         for step in steps {
+            if matches!(
+                AiProvider::from_str(&step.provider),
+                Some(AiProvider::Api(_))
+            ) {
+                kept.push(step);
+                continue;
+            }
             let decision = snapshot.evaluate(&step, cfg.window, cfg.threshold_percent);
             let label = Self::step_debug_label(&step);
             let (verb, extra) = match &decision {
@@ -321,6 +347,8 @@ impl AiService {
             language: "Japanese".to_string(),
             models: ModelsConfig::default(),
             codex_reasoning_effort: "low".to_string(),
+            openai_api_effort: String::new(),
+            claude_api_effort: String::new(),
             timeout_seconds: 60, // デフォルト60秒（Config::defaultと同値）
             debug: false,
             debug_to_stderr: false,
@@ -573,11 +601,17 @@ impl AiService {
         // 使えるかをランタイムに問い合わせる。常に問い合わせないのは、CLI プロバイダー
         // だけで完結する実行にモデル初期化のコストを載せないため。
         let mut apple_candidate = false;
+        let mut missing_api_keys = Vec::new();
         for step in &self.steps {
             let Some(provider) = AiProvider::from_str(&step.provider) else {
                 continue;
             };
             if !self.is_step_installed(step, &provider) {
+                if let AiProvider::Api(api) = provider
+                    && !missing_api_keys.contains(&api.key_env())
+                {
+                    missing_api_keys.push(api.key_env());
+                }
                 continue;
             }
             if matches!(provider, AiProvider::AppleIntelligence) {
@@ -587,7 +621,16 @@ impl AiService {
             return Ok(());
         }
         if apple_candidate {
-            return Self::check_apple_runtime();
+            let result = Self::check_apple_runtime();
+            if result.is_ok() || missing_api_keys.is_empty() {
+                return result;
+            }
+        }
+        if !missing_api_keys.is_empty() {
+            return Err(AppError::AiProviderInputError(format!(
+                "API プロバイダーを使うには {} のいずれかを環境変数に設定してください。",
+                missing_api_keys.join(" / ")
+            )));
         }
         Err(AppError::NoAiProviderInstalled)
     }
@@ -609,6 +652,9 @@ impl AiService {
     /// ステップの実行バイナリがインストールされているかチェック。
     /// command 指定があればその先頭バイナリを、なければ provider 既定コマンドを調べる。
     fn is_step_installed(&self, step: &ProviderStep, provider: &AiProvider) -> bool {
+        if let AiProvider::Api(api) = provider {
+            return api.api_key().is_some();
+        }
         // Apple Intelligence: apple-ai feature 有効時のみ利用可能（ランタイム可否は
         // verify_installation と実呼び出しで確認する）
         if matches!(provider, AiProvider::AppleIntelligence) {
@@ -731,17 +777,26 @@ impl AiService {
         provider: &AiProvider,
         step: &'a ProviderStep,
     ) -> &'a str {
-        step.model
+        let model = step
+            .model
             .as_deref()
             .filter(|m| !m.is_empty())
-            .unwrap_or_else(|| provider.model_in(&self.models))
+            .unwrap_or_else(|| provider.model_in(&self.models));
+        match (provider, model) {
+            (AiProvider::Api(ApiProvider::OpenAi), "") => OPENAI_API_MODEL,
+            (AiProvider::Api(ApiProvider::Claude), "") => CLAUDE_API_MODEL,
+            _ => model,
+        }
     }
 
     /// ログ表示用のステップラベル(プロバイダー名 + モデル + アカウント識別)。
     fn step_label(provider: &AiProvider, step: &ProviderStep, model: &str) -> String {
         let mut label = provider.name().to_string();
         let model = (!model.is_empty()).then_some(model);
-        let account = step.account_hint();
+        let account = match provider {
+            AiProvider::Api(_) => step.name.clone(),
+            _ => step.account_hint(),
+        };
         let detail = match (model, account) {
             (Some(m), Some(a)) => Some(format!("{m}, {a}")),
             (Some(m), None) => Some(m.to_string()),
@@ -754,7 +809,7 @@ impl AiService {
         label
     }
 
-    /// フォールバック付きでAI CLIを使用してコミットメッセージを生成
+    /// フォールバック付きで AI プロバイダーを使用してコミットメッセージを生成
     ///
     /// プレフィックス形式:
     /// - None: 自動判定（過去コミットから推論）
@@ -1104,6 +1159,38 @@ impl AiService {
         prompt: &str,
         captured: &mut CapturedOutput,
     ) -> Result<CleanedResponse, AppError> {
+        if let AiProvider::Api(api) = provider {
+            let default_effort = match api {
+                ApiProvider::OpenAi => &self.openai_api_effort,
+                ApiProvider::Claude => &self.claude_api_effort,
+            };
+            let effort = step.effort.as_deref().unwrap_or(default_effort).trim();
+            if self.debug {
+                Self::emit_debug_line(
+                    self.debug_to_stderr,
+                    &format!(
+                        "API request: POST {} (model={model}, effort={})",
+                        api.endpoint(),
+                        if effort.is_empty() { "default" } else { effort },
+                    ),
+                );
+            }
+            captured.stdout = api.generate(
+                model,
+                effort,
+                prompt,
+                Duration::from_secs(self.timeout_seconds),
+            )?;
+            let cleaned = Self::clean_message_detailed(captured.stdout.trim());
+            if cleaned.message.is_empty() {
+                return Err(AppError::AiProviderEmptyResponse(format!(
+                    "{} returned an empty commit message",
+                    api.name(),
+                )));
+            }
+            return Ok(cleaned);
+        }
+
         // opencode / grok は一時ファイル経由でプロンプトを渡す。
         // opencode は stdin サポートが不明確なため、grok は `--prompt-file` を使うと
         // `-p <PROMPT>` で長大な diff を渡すより堅牢(引数長制限や cmd.exe 経由の
@@ -5337,15 +5424,7 @@ mod tests {
                 antigravity: String::new(),
                 ..Default::default()
             },
-            codex_reasoning_effort: "low".to_string(),
-            timeout_seconds: 60,
-            debug: false,
-            debug_to_stderr: false,
-            provider_override: false,
-            legacy_gemini_alias_detected: false,
-            ai_usage_notes: Vec::new(),
-            ai_usage_gate_blocked: false,
-            dev_log: None,
+            ..Default::default()
         };
         let cmd = service.format_command_for_debug(
             &AiProvider::Antigravity,
@@ -5376,15 +5455,8 @@ mod tests {
                 antigravity: "GPT-OSS 120B (Medium)".to_string(),
                 ..Default::default()
             },
-            codex_reasoning_effort: "low".to_string(),
-            timeout_seconds: 60,
             debug: true,
-            debug_to_stderr: false,
-            provider_override: false,
-            legacy_gemini_alias_detected: false,
-            ai_usage_notes: Vec::new(),
-            ai_usage_gate_blocked: false,
-            dev_log: None,
+            ..Default::default()
         };
         let cmd = service.format_command_for_debug(
             &AiProvider::Antigravity,
@@ -5406,15 +5478,7 @@ mod tests {
             steps: vec![ProviderStep::from_provider("codex")],
             language: "Japanese".to_string(),
             models: ModelsConfig::default(),
-            codex_reasoning_effort: "low".to_string(),
-            timeout_seconds: 60,
-            debug: false,
-            debug_to_stderr: false,
-            provider_override: false,
-            legacy_gemini_alias_detected: false,
-            ai_usage_notes: Vec::new(),
-            ai_usage_gate_blocked: false,
-            dev_log: None,
+            ..Default::default()
         };
         let cmd = service.format_command_for_debug(
             &AiProvider::Codex,
@@ -5435,15 +5499,7 @@ mod tests {
                 claude: "haiku".to_string(),
                 ..Default::default()
             },
-            codex_reasoning_effort: "low".to_string(),
-            timeout_seconds: 60,
-            debug: false,
-            debug_to_stderr: false,
-            provider_override: false,
-            legacy_gemini_alias_detected: false,
-            ai_usage_notes: Vec::new(),
-            ai_usage_gate_blocked: false,
-            dev_log: None,
+            ..Default::default()
         };
         let cmd = service.format_command_for_debug(
             &AiProvider::Claude,

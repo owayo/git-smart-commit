@@ -31,13 +31,13 @@
 
 ---
 
-git-sc reads your staged diff, detects the commit format the repository already uses, and asks an AI you already have access to (Antigravity CLI, Codex CLI, Claude Code, opencode, Grok CLI, or on-device Apple Intelligence) to write the message. When a provider fails or runs out of quota, the next step of your fallback chain takes over.
+git-sc reads your staged diff and generates a commit message in the format your repository already uses. You can use OpenAI or Claude via API, a coding agent CLI, or Apple Intelligence. When a provider fails or runs out of quota, the next step of your fallback chain takes over.
 
-It is built to run unattended from a coding agent's stop hook (`git-sc --all --yes --quiet`), so the work an agent leaves behind is committed with a message that describes it. git-sc holds no API keys of its own; each CLI provider uses its own login.
+It is built to run unattended from a coding agent's stop hook (`git-sc --all --yes --quiet`), so the work an agent leaves behind is committed with a message that describes it. API providers read keys from the environment. CLI providers use their own login.
 
 ## Features
 
-- **Multi-Provider Support**: Supports Antigravity CLI (`agy`, the successor of Gemini CLI), Codex CLI, Claude Code, opencode, Grok CLI, and Apple Intelligence with automatic fallback. The same provider can appear multiple times with different models or accounts ([provider fallback chain](docs/configuration.md))
+- **Multi-Provider Support**: Supports Antigravity CLI (`agy`, the successor of Gemini CLI), Codex CLI, Claude Code, opencode, Grok CLI, Apple Intelligence, OpenAI API, and Claude API with automatic fallback. The same provider can appear multiple times with different models or accounts ([provider fallback chain](docs/configuration.md))
 - **Smart Cooldown**: Automatically demotes failed steps for 1 hour (configurable), keyed per provider+model+account so one rate-limited account or model does not block the others
 - **Format Detection**: Detects commit format from recent commits (Conventional, Bracket, Emoji, etc.)
 - **Empty Repo Safe**: Auto format detection falls back cleanly even when the repository has no commits and Git outputs localized messages
@@ -53,6 +53,7 @@ It is built to run unattended from a coding agent's stop hook (`git-sc --all --y
 
 - **Git**: Required
 - **AI Provider** (at least one):
+  - OpenAI API or Claude API with an API key in `OPENAI_API_KEY` or `ANTHROPIC_API_KEY`
   - Antigravity CLI (`agy`, successor of Gemini CLI): see https://antigravity.google/docs/gcli-migration (the legacy Gemini CLI stopped serving requests on 2026-06-18)
   - Codex CLI: `npm install -g @openai/codex`
   - Claude Code: `curl -fsSL https://claude.ai/install.sh | bash`
@@ -128,6 +129,20 @@ git-sc -n
 # Generate the message, confirm it, and commit
 git-sc
 ```
+
+### Generate with an API
+
+Set the API key in your environment and preview a message for your staged changes.
+
+```sh
+export OPENAI_API_KEY='your-openai-api-key'
+git-sc -n -p openai-api
+
+export ANTHROPIC_API_KEY='your-anthropic-api-key'
+git-sc -n -p claude-api
+```
+
+Add the API providers to your `providers` list to use them by default. See the settings for model and effort overrides. [API provider configuration](docs/configuration.md#api-providers)
 
 ## Usage
 

@@ -31,13 +31,13 @@
 
 ---
 
-git-sc は、ステージした差分とリポジトリで使われているコミット形式を読み取り、手元で使える AI にコミットメッセージを書かせます。使える AI は Antigravity CLI、Codex CLI、Claude Code、opencode、Grok CLI と、端末内で動く Apple Intelligence です。プロバイダーが失敗したり利用枠を使い切ったりしたときは、フォールバックチェーンの次のステップが引き継ぎます。
+git-sc は、ステージした差分を読み取り、リポジトリの書式に沿ったコミットメッセージを AI で生成します。OpenAI API や Claude API のほか、手元の CLI や Apple Intelligence も使えます。プロバイダーが失敗したり利用枠を使い切ったりしたときは、フォールバックチェーンの次のステップが引き継ぎます。
 
-コーディングエージェントの Stop フックから無人で動かす前提で作っています（`git-sc --all --yes --quiet`）。エージェントが残した作業は、その内容を説明するメッセージ付きでコミットされます。git-sc 自身は API キーを持たず、CLI のプロバイダーはそれぞれの CLI のログインを使います。
+コーディングエージェントの Stop フックから無人で動かす前提で作っています（`git-sc --all --yes --quiet`）。エージェントが残した作業は、その内容を説明するメッセージ付きでコミットされます。API プロバイダーは環境変数の API キーを使います。CLI プロバイダーは各 CLI のログインを使います。
 
 ## 機能
 
-- **マルチプロバイダー対応**: Antigravity CLI（`agy`、Gemini CLI の後継）、Codex CLI、Claude Code、opencode、Grok CLI、Apple Intelligence を自動フォールバック付きでサポート。同じプロバイダーを異なるモデル・アカウントで複数回並べられる（[プロバイダーのフォールバックチェーン](docs/configuration.ja.md)）
+- **マルチプロバイダー対応**: Antigravity CLI（`agy`、Gemini CLI の後継）、Codex CLI、Claude Code、opencode、Grok CLI、Apple Intelligence、OpenAI API、Claude API を自動フォールバック付きでサポート。同じプロバイダーを異なるモデル・アカウントで複数回並べられる（[プロバイダーのフォールバックチェーン](docs/configuration.ja.md)）
 - **スマートクールダウン**: 失敗したステップの優先度を 1 時間（設定可能）下げ、同じステップで失敗を繰り返さないようにする。クールダウンはプロバイダー・モデル・アカウントの組ごとに管理するので、1 つのアカウントやモデルがレート制限に達しても、ほかのステップは巻き添えにならない
 - **フォーマット自動検出**: 過去のコミットから形式を自動判断（Conventional、Bracket、Emoji など）
 - **空リポジトリ対応**: コミットがまだないリポジトリでも、形式の自動判定はエラーにならず Conventional Commits 形式を使う（Git のロケールに依存しない）
@@ -53,6 +53,7 @@ git-sc は、ステージした差分とリポジトリで使われているコ�
 
 - **Git**: 必須
 - **AI プロバイダー**（少なくとも 1 つ）:
+  - OpenAI API または Claude API: API キーを `OPENAI_API_KEY` または `ANTHROPIC_API_KEY` に設定
   - Antigravity CLI（`agy`、Gemini CLI の後継）: https://antigravity.google/docs/gcli-migration を参照（旧 Gemini CLI は 2026年6月18日に停止）
   - Codex CLI: `npm install -g @openai/codex`
   - Claude Code: `curl -fsSL https://claude.ai/install.sh | bash`
@@ -128,6 +129,20 @@ git-sc -n
 # メッセージを生成し、確認してコミットする
 git-sc
 ```
+
+### API で生成する
+
+API キーを環境変数に設定し、ステージ済みの変更をプレビューします。
+
+```sh
+export OPENAI_API_KEY='your-openai-api-key'
+git-sc -n -p openai-api
+
+export ANTHROPIC_API_KEY='your-anthropic-api-key'
+git-sc -n -p claude-api
+```
+
+普段から API を使う場合は、設定ファイルの `providers` に API プロバイダーを指定します。モデルと effort の設定例もあります。[API プロバイダーの設定](docs/configuration.ja.md#api-プロバイダー)
 
 ## 使い方
 
