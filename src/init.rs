@@ -4,6 +4,8 @@
 
 use std::fs;
 use std::io::{self, Write};
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use crate::config::Config;
@@ -48,13 +50,20 @@ impl InitCommand {
 
         // 設定ファイルを書き込み
         let content = Config::default_config_content();
-        fs::write(&config_path, content).map_err(|e| {
-            AppError::ConfigError(format!(
-                "設定ファイルの書き込みに失敗しました {}: {}",
-                config_path.display(),
-                e
-            ))
-        })?;
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        options.mode(0o600);
+        options
+            .open(&config_path)
+            .and_then(|mut file| file.write_all(content.as_bytes()))
+            .map_err(|e| {
+                AppError::ConfigError(format!(
+                    "設定ファイルの書き込みに失敗しました {}: {}",
+                    config_path.display(),
+                    e
+                ))
+            })?;
 
         Ok(config_path)
     }
@@ -137,6 +146,11 @@ mod tests {
 
         assert_eq!(path, expected_path);
         assert!(path.exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o077, 0);
+        }
 
         let content = fs::read_to_string(&path).unwrap();
         let config: Config = toml::from_str(&content).unwrap();

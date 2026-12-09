@@ -11,7 +11,8 @@ use super::apple::{AppleOutcome, AppleRequest};
 use super::process::TempFile;
 use super::prompt::CleanedResponse;
 use crate::config::{
-    CLAUDE_API_MODEL, Config, ModelsConfig, OPENAI_API_MODEL, ProviderStep, canonical_provider_key,
+    ApiKeys, CLAUDE_API_MODEL, Config, ModelsConfig, OPENAI_API_MODEL, ProviderStep,
+    canonical_provider_key,
 };
 #[cfg(all(target_os = "macos", feature = "apple-ai"))]
 use crate::devlog::TokenUsageRecord;
@@ -127,6 +128,7 @@ pub struct AiService {
     pub(super) codex_reasoning_effort: String,
     openai_api_effort: String,
     claude_api_effort: String,
+    api_keys: ApiKeys,
     pub(super) timeout_seconds: u64,
     pub(super) debug: bool,
     /// デバッグ出力を stdout ではなく stderr へ流すか。
@@ -219,6 +221,7 @@ impl AiService {
             codex_reasoning_effort: config.codex_reasoning_effort.clone(),
             openai_api_effort: config.openai_api_effort.clone(),
             claude_api_effort: config.claude_api_effort.clone(),
+            api_keys: config.api_keys.clone(),
             timeout_seconds: config.provider_timeout_seconds,
             debug: false,
             debug_to_stderr: false,
@@ -349,6 +352,7 @@ impl AiService {
             codex_reasoning_effort: "low".to_string(),
             openai_api_effort: String::new(),
             claude_api_effort: String::new(),
+            api_keys: ApiKeys::default(),
             timeout_seconds: 60, // デフォルト60秒（Config::defaultと同値）
             debug: false,
             debug_to_stderr: false,
@@ -628,7 +632,7 @@ impl AiService {
         }
         if !missing_api_keys.is_empty() {
             return Err(AppError::AiProviderInputError(format!(
-                "API プロバイダーを使うには {} のいずれかを環境変数に設定してください。",
+                "API キーをグローバル設定の [api_keys]、api_keys_file、または環境変数 {} で指定してください。",
                 missing_api_keys.join(" / ")
             )));
         }
@@ -653,7 +657,7 @@ impl AiService {
     /// command 指定があればその先頭バイナリを、なければ provider 既定コマンドを調べる。
     fn is_step_installed(&self, step: &ProviderStep, provider: &AiProvider) -> bool {
         if let AiProvider::Api(api) = provider {
-            return api.api_key().is_some();
+            return api.api_key(&self.api_keys).is_some();
         }
         // Apple Intelligence: apple-ai feature 有効時のみ利用可能（ランタイム可否は
         // verify_installation と実呼び出しで確認する）
@@ -1180,6 +1184,7 @@ impl AiService {
                 effort,
                 prompt,
                 Duration::from_secs(self.timeout_seconds),
+                &self.api_keys,
             )?;
             let cleaned = Self::clean_message_detailed(captured.stdout.trim());
             if cleaned.message.is_empty() {

@@ -99,29 +99,53 @@ Cooldown state is shared by every repository (`~/.config/git-sc/.providers-state
 
 `openai-api` connects directly to the OpenAI Responses API over HTTPS, and `claude-api` connects to the Anthropic Messages API. Preview a message for staged changes with `git-sc -n -p openai-api` or `git-sc -n -p claude-api`.
 
-| Provider | API key environment variable | Model setting and default | Effort setting |
-|---|---|---|---|
-| `openai-api` | `OPENAI_API_KEY` | `models.openai_api` (`gpt-6-luna`) | `openai_api_effort` |
-| `claude-api` | `ANTHROPIC_API_KEY` | `models.claude_api` (`claude-haiku-5-5`) | `claude_api_effort` |
+| Provider | API key setting | Environment fallback | Model setting and default | Effort setting |
+|---|---|---|---|---|
+| `openai-api` | `api_keys.openai` | `OPENAI_API_KEY` | `models.openai_api` (`gpt-6-luna`) | `openai_api_effort` |
+| `claude-api` | `api_keys.claude` | `ANTHROPIC_API_KEY` | `models.claude_api` (`claude-haiku-5-5`) | `claude_api_effort` |
 
-This configuration tries the OpenAI API first, then falls back to the Claude API.
+Add this configuration to `~/.config/git-sc/config.toml` to try the OpenAI API first, then fall back to the Claude API.
 
 ```toml
 providers = ["openai-api", "claude-api"]
 openai_api_effort = "low"
 claude_api_effort = "low"
 
+[api_keys]
+openai = "your-openai-api-key"
+claude = "your-anthropic-api-key"
+
 [models]
 openai_api = "gpt-6-luna"
 claude_api = "claude-haiku-5-5"
 ```
 
-- Export the key in the environment that launches git-sc. API steps support `provider`, `model`, `effort`, and `name`. The chain skips API steps without a key.
+- Store API keys in your global configuration. On macOS and Linux, use `chmod 600 ~/.config/git-sc/config.toml` to restrict access to the file.
+- API steps support `provider`, `model`, `effort`, and `name`. The chain skips a step if the key is missing from both the global configuration and the environment.
 - If `OPENAI_BASE_URL` or `ANTHROPIC_BASE_URL` points to a custom gateway, the corresponding API step fails before sending any data. Use the official base URL or unset the variable to use that step.
 - Claude Code inherits `ANTHROPIC_API_KEY` when it runs in the same environment and can use it for API billing. [Claude Code authentication](https://code.claude.com/docs/en/authentication)
 - A step such as `{ provider = "claude-api", model = "claude-haiku-5-5", effort = "medium" }` overrides the model and effort for that step. When you select a provider with `-p`, git-sc uses the provider-level settings in the table.
 - Omit effort or set it to `""` to use the model's default. Supported values depend on the model. [OpenAI models](https://developers.openai.com/api/docs/models), [Claude effort](https://platform.claude.com/docs/en/build-with-claude/effort)
 - The selected API receives the prompt, including the diff. Each service's API billing and data handling terms apply.
+
+### Store API keys in a separate file
+
+If you track `config.toml` in Git, store keys in a `.env` file outside version control. Add its path to the top level of the global configuration.
+
+```toml
+api_keys_file = "~/.local/share/git-sc/.env"
+```
+
+git-sc reads keys from the global `[api_keys]` table first, then `api_keys_file`, then the environment. Relative paths are resolved from the directory containing `config.toml`.
+
+git-sc parses the file as dotenv regardless of its filename, and reads `OPENAI_API_KEY` and `ANTHROPIC_API_KEY`.
+
+If the file sets `OPENAI_BASE_URL` or `ANTHROPIC_BASE_URL` to a custom gateway, git-sc skips the corresponding key from that file.
+
+```dotenv
+OPENAI_API_KEY="your-openai-api-key"
+ANTHROPIC_API_KEY="your-anthropic-api-key"
+```
 
 ## Advanced: Provider Fallback Chain (model / account / command)
 

@@ -33,7 +33,7 @@
 
 git-sc は、ステージした差分を読み取り、リポジトリの書式に沿ったコミットメッセージを AI で生成します。OpenAI API や Claude API のほか、手元の CLI や Apple Intelligence も使えます。プロバイダーが失敗したり利用枠を使い切ったりしたときは、フォールバックチェーンの次のステップが引き継ぎます。
 
-コーディングエージェントの Stop フックから無人で動かす前提で作っています（`git-sc --all --yes --quiet`）。エージェントが残した作業は、その内容を説明するメッセージ付きでコミットされます。API プロバイダーは環境変数の API キーを使います。CLI プロバイダーは各 CLI のログインを使います。
+コーディングエージェントの Stop フックから無人で動かす前提で作っています（`git-sc --all --yes --quiet`）。エージェントが残した作業は、その内容を説明するメッセージ付きでコミットされます。API プロバイダーはグローバル設定または環境変数の API キーを使います。CLI プロバイダーは各 CLI のログインを使います。
 
 ## 機能
 
@@ -53,7 +53,7 @@ git-sc は、ステージした差分を読み取り、リポジトリの書式�
 
 - **Git**: 必須
 - **AI プロバイダー**（少なくとも 1 つ）:
-  - OpenAI API または Claude API: API キーを `OPENAI_API_KEY` または `ANTHROPIC_API_KEY` に設定
+  - OpenAI API または Claude API: API キーをグローバル設定の `[api_keys]` または環境変数に設定
   - Antigravity CLI（`agy`、Gemini CLI の後継）: https://antigravity.google/docs/gcli-migration を参照（旧 Gemini CLI は 2026年6月18日に停止）
   - Codex CLI: `npm install -g @openai/codex`
   - Claude Code: `curl -fsSL https://claude.ai/install.sh | bash`
@@ -132,13 +132,12 @@ git-sc
 
 ### API で生成する
 
-API キーを環境変数に設定し、ステージ済みの変更をプレビューします。
+API キーを `~/.config/git-sc/config.toml` の `[api_keys]` に設定します。OpenAI の設定名は `openai`、Claude は `claude` です。環境変数の `OPENAI_API_KEY` と `ANTHROPIC_API_KEY` も使えます。
+
+ステージ済みの変更からコミットメッセージを生成し、プレビューします。
 
 ```sh
-export OPENAI_API_KEY='your-openai-api-key'
 git-sc -n -p openai-api
-
-export ANTHROPIC_API_KEY='your-anthropic-api-key'
 git-sc -n -p claude-api
 ```
 
