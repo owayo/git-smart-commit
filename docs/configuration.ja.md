@@ -98,29 +98,53 @@ provider_timeout_seconds = 60
 
 `openai-api` は OpenAI Responses API、`claude-api` は Anthropic Messages API に HTTPS で接続します。`git-sc -n -p openai-api` や `git-sc -n -p claude-api` で、ステージ済みの変更からメッセージを生成してプレビューできます。
 
-| プロバイダー | API キーの環境変数 | モデル設定と既定モデル | effort 設定 |
-|---|---|---|---|
-| `openai-api` | `OPENAI_API_KEY` | `models.openai_api`（`gpt-6-luna`） | `openai_api_effort` |
-| `claude-api` | `ANTHROPIC_API_KEY` | `models.claude_api`（`claude-haiku-5-5`） | `claude_api_effort` |
+| プロバイダー | API キーの設定名 | 設定が空のときに使う環境変数 | モデル設定と既定モデル | effort 設定 |
+|---|---|---|---|---|
+| `openai-api` | `api_keys.openai` | `OPENAI_API_KEY` | `models.openai_api`（`gpt-6-luna`） | `openai_api_effort` |
+| `claude-api` | `api_keys.claude` | `ANTHROPIC_API_KEY` | `models.claude_api`（`claude-haiku-5-5`） | `claude_api_effort` |
 
-次の設定では OpenAI API を先に試し、失敗したら Claude API に進みます。
+次の例を `~/.config/git-sc/config.toml` に設定すると、OpenAI API を先に試し、失敗したら Claude API に進みます。
 
 ```toml
 providers = ["openai-api", "claude-api"]
 openai_api_effort = "low"
 claude_api_effort = "low"
 
+[api_keys]
+openai = "your-openai-api-key"
+claude = "your-anthropic-api-key"
+
 [models]
 openai_api = "gpt-6-luna"
 claude_api = "claude-haiku-5-5"
 ```
 
-- git-sc を起動するシェルで、API キーを環境変数に設定します。API のステップで使える設定は `provider`、`model`、`effort`、`name` です。キーが未設定のステップはスキップします。
+- API キーはユーザーのグローバル設定に書きます。キーを直接書く場合は macOS や Linux で `chmod 600 ~/.config/git-sc/config.toml` を実行し、ファイルへのアクセスを本人に限定できます。
+- API のステップで使える設定は `provider`、`model`、`effort`、`name` です。グローバル設定と環境変数のどちらにもキーがなければ、そのステップはスキップします。
 - `OPENAI_BASE_URL` や `ANTHROPIC_BASE_URL` が独自のゲートウェイを指す場合、その API ステップは送信前に失敗します。公式 API を使う場合は、該当する変数を解除するか公式のベース URL を設定してください。
 - 同じ環境で Claude Code を起動すると、Claude Code も `ANTHROPIC_API_KEY` を引き継ぎ、API 課金で動作する場合があります。[Claude Code の認証](https://code.claude.com/docs/en/authentication)
 - `providers` に `{ provider = "claude-api", model = "claude-haiku-5-5", effort = "medium" }` と書くと、そのステップのモデルと effort を上書きできます。`-p` でプロバイダーを選択した場合は、上の表にあるプロバイダー別の設定を使います。
 - effort を省略するか `""` を指定すると、モデル側の既定値を使います。利用可能な値はモデルごとに異なります。[OpenAI モデル一覧](https://developers.openai.com/api/docs/models)、[Claude の effort](https://platform.claude.com/docs/en/build-with-claude/effort)
 - 差分を含むプロンプトは、選択した API に送信されます。API の利用料金とデータの取り扱いには、各サービスの契約が適用されます。
+
+### API キーを別のファイルに置く
+
+`config.toml` を Git で管理している場合は、Git 管理外の `.env` ファイルにキーを保存し、グローバル設定のトップレベルにパスを書きます。
+
+```toml
+api_keys_file = "~/.local/share/git-sc/.env"
+```
+
+キーはグローバル設定の `[api_keys]`、`api_keys_file`、環境変数の順に探します。相対パスは `config.toml` のあるディレクトリが基準です。
+
+指定したファイルは名前や拡張子にかかわらず dotenv 形式で読み込みます。使用する項目は `OPENAI_API_KEY` と `ANTHROPIC_API_KEY` です。
+
+`OPENAI_BASE_URL` や `ANTHROPIC_BASE_URL` がファイル内で独自のゲートウェイを指す場合、対応するキーは読み飛ばします。
+
+```dotenv
+OPENAI_API_KEY="your-openai-api-key"
+ANTHROPIC_API_KEY="your-anthropic-api-key"
+```
 
 ## 応用: プロバイダーフォールバックチェーン（モデル/アカウント/コマンド）
 

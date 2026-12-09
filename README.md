@@ -33,7 +33,7 @@
 
 git-sc reads your staged diff and generates a commit message in the format your repository already uses. You can use OpenAI or Claude via API, a coding agent CLI, or Apple Intelligence. When a provider fails or runs out of quota, the next step of your fallback chain takes over.
 
-It is built to run unattended from a coding agent's stop hook (`git-sc --all --yes --quiet`), so the work an agent leaves behind is committed with a message that describes it. API providers read keys from the environment. CLI providers use their own login.
+It is built to run unattended from a coding agent's stop hook (`git-sc --all --yes --quiet`), so the work an agent leaves behind is committed with a message that describes it. API providers read keys from global settings or the environment. CLI providers use their own login.
 
 ## Features
 
@@ -53,7 +53,7 @@ It is built to run unattended from a coding agent's stop hook (`git-sc --all --y
 
 - **Git**: Required
 - **AI Provider** (at least one):
-  - OpenAI API or Claude API with an API key in `OPENAI_API_KEY` or `ANTHROPIC_API_KEY`
+  - OpenAI API or Claude API with an API key in global `[api_keys]` settings or the environment
   - Antigravity CLI (`agy`, successor of Gemini CLI): see https://antigravity.google/docs/gcli-migration (the legacy Gemini CLI stopped serving requests on 2026-06-18)
   - Codex CLI: `npm install -g @openai/codex`
   - Claude Code: `curl -fsSL https://claude.ai/install.sh | bash`
@@ -132,13 +132,12 @@ git-sc
 
 ### Generate with an API
 
-Set the API key in your environment and preview a message for your staged changes.
+Set your API key under `[api_keys]` in `~/.config/git-sc/config.toml`. Use `openai` for OpenAI or `claude` for Claude. You can also use the `OPENAI_API_KEY` or `ANTHROPIC_API_KEY` environment variable.
+
+Preview a commit message for your staged changes.
 
 ```sh
-export OPENAI_API_KEY='your-openai-api-key'
 git-sc -n -p openai-api
-
-export ANTHROPIC_API_KEY='your-anthropic-api-key'
 git-sc -n -p claude-api
 ```
 

@@ -1,8 +1,10 @@
+use std::borrow::Cow;
 use std::time::Duration;
 
 use serde_json::{Value, json};
 use ureq::http::HeaderValue;
 
+use crate::config::ApiKeys;
 use crate::error::AppError;
 
 #[derive(Debug, Clone, Copy)]
@@ -35,15 +37,22 @@ impl ApiProvider {
 
     pub(super) fn key_env(self) -> &'static str {
         match self {
-            Self::OpenAi => "OPENAI_API_KEY",
-            Self::Claude => "ANTHROPIC_API_KEY",
+            Self::OpenAi => ApiKeys::OPENAI_ENV,
+            Self::Claude => ApiKeys::CLAUDE_ENV,
         }
     }
 
-    pub(super) fn api_key(self) -> Option<String> {
+    pub(super) fn api_key(self, keys: &ApiKeys) -> Option<Cow<'_, str>> {
+        let configured = match self {
+            Self::OpenAi => keys.openai.as_deref(),
+            Self::Claude => keys.claude.as_deref(),
+        };
+        if let Some(key) = configured.map(str::trim).filter(|key| !key.is_empty()) {
+            return Some(Cow::Borrowed(key));
+        }
         let key = std::env::var(self.key_env()).ok()?;
         let key = key.trim();
-        (!key.is_empty()).then(|| key.to_owned())
+        (!key.is_empty()).then(|| Cow::Owned(key.to_owned()))
     }
 
     pub(super) fn generate(
@@ -52,26 +61,26 @@ impl ApiProvider {
         effort: &str,
         prompt: &str,
         timeout: Duration,
+        keys: &ApiKeys,
     ) -> Result<String, AppError> {
         let (base_url_env, default_base) = match self {
-            Self::OpenAi => ("OPENAI_BASE_URL", "https://api.openai.com/v1"),
-            Self::Claude => ("ANTHROPIC_BASE_URL", "https://api.anthropic.com"),
+            Self::OpenAi => (ApiKeys::OPENAI_BASE_ENV, ApiKeys::OPENAI_BASE_URL),
+            Self::Claude => (ApiKeys::CLAUDE_BASE_ENV, ApiKeys::CLAUDE_BASE_URL),
         };
         // ゲートウェイ用のキーと差分が公式 API に送られないようにする。
         if let Some(base_url) = std::env::var_os(base_url_env)
-            && !base_url.to_str().is_some_and(|value| {
-                let value = value.trim();
-                value.is_empty() || value.trim_end_matches('/') == default_base
-            })
+            && !base_url
+                .to_str()
+                .is_some_and(|value| ApiKeys::uses_official_base(value, default_base))
         {
             return Err(AppError::AiProviderInputError(format!(
                 "{} を使うには {base_url_env} を解除するか {default_base} に設定してください。",
                 self.name(),
             )));
         }
-        let key = self.api_key().ok_or_else(|| {
+        let key = self.api_key(keys).ok_or_else(|| {
             AppError::AiProviderInputError(format!(
-                "{} を環境変数に設定してください。",
+                "API キーをグローバル設定の [api_keys]、api_keys_file、または環境変数 {} で指定してください。",
                 self.key_env()
             ))
         })?;
@@ -140,8 +149,8 @@ impl ApiProvider {
         };
         let mut value = HeaderValue::from_str(&value).map_err(|_| {
             AppError::AiProviderInputError(format!(
-                "{} に無効な値が設定されています。",
-                self.key_env()
+                "{} の API キーに無効な文字が含まれています。",
+                self.name()
             ))
         })?;
         value.set_sensitive(true);

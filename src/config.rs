@@ -395,6 +395,33 @@ impl PartialAiUsageConfig {
     }
 }
 
+/// グローバル設定から読み込む API 認証情報。
+#[derive(Clone, Default, Deserialize)]
+pub(crate) struct ApiKeys {
+    pub(crate) openai: Option<String>,
+    pub(crate) claude: Option<String>,
+}
+
+impl ApiKeys {
+    pub(crate) const OPENAI_ENV: &str = "OPENAI_API_KEY";
+    pub(crate) const CLAUDE_ENV: &str = "ANTHROPIC_API_KEY";
+    pub(crate) const OPENAI_BASE_ENV: &str = "OPENAI_BASE_URL";
+    pub(crate) const CLAUDE_BASE_ENV: &str = "ANTHROPIC_BASE_URL";
+    pub(crate) const OPENAI_BASE_URL: &str = "https://api.openai.com/v1";
+    pub(crate) const CLAUDE_BASE_URL: &str = "https://api.anthropic.com";
+
+    pub(crate) fn uses_official_base(value: &str, official: &str) -> bool {
+        let value = value.trim();
+        value.is_empty() || value.trim_end_matches('/') == official
+    }
+}
+
+impl std::fmt::Debug for ApiKeys {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ApiKeys([redacted])")
+    }
+}
+
 /// 設定ファイルからの部分読み込み用
 ///
 /// 全フィールドが `Option` のため、部分設定ファイルでもパースに失敗しない。
@@ -415,6 +442,8 @@ struct PartialConfig {
     pub codex_reasoning_effort: Option<String>,
     pub openai_api_effort: Option<String>,
     pub claude_api_effort: Option<String>,
+    pub api_keys: Option<ApiKeys>,
+    pub api_keys_file: Option<String>,
     pub ai_usage: Option<PartialAiUsageConfig>,
     /// `[dev_log]`。グローバル設定でのみ採用し、プロジェクト設定の値は捨てる
     /// (`merge_into` を参照)。
@@ -458,6 +487,7 @@ impl PartialConfig {
                 .unwrap_or(defaults.codex_reasoning_effort),
             openai_api_effort: self.openai_api_effort.unwrap_or(defaults.openai_api_effort),
             claude_api_effort: self.claude_api_effort.unwrap_or(defaults.claude_api_effort),
+            api_keys: self.api_keys.unwrap_or_default(),
             ai_usage: self
                 .ai_usage
                 .map(|partial| partial.apply_to(AiUsageConfig::default()))
@@ -737,6 +767,9 @@ pub struct Config {
     pub openai_api_effort: String,
     #[serde(default)]
     pub claude_api_effort: String,
+    /// グローバル設定専用。設定の書き出しから認証情報を除く。
+    #[serde(default, skip_serializing)]
+    pub(crate) api_keys: ApiKeys,
     /// ai-usage --json 連携設定(省略時は連携無効)。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ai_usage: Option<AiUsageConfig>,
@@ -791,6 +824,7 @@ impl Default for Config {
             codex_reasoning_effort: default_codex_reasoning_effort(),
             openai_api_effort: String::new(),
             claude_api_effort: String::new(),
+            api_keys: ApiKeys::default(),
             ai_usage: None,
             dev_log: None,
         }
@@ -846,8 +880,30 @@ impl Config {
         let content = fs::read_to_string(&path)
             .map_err(|e| AppError::ConfigError(format!("Failed to read global config: {}", e)))?;
 
-        match toml::from_str(&content) {
-            Ok(config) => Ok(Some(config)),
+        match toml::from_str::<PartialConfig>(&content) {
+            Ok(mut config) => {
+                if let Some(file) = config.api_keys_file.take() {
+                    let keys_path = path.with_file_name(shellexpand::tilde(&file).as_ref());
+                    match Self::read_api_keys_file(&keys_path) {
+                        Ok(keys) => {
+                            let inline = config.api_keys.get_or_insert_with(ApiKeys::default);
+                            for (configured, fallback) in [
+                                (&mut inline.openai, keys.openai),
+                                (&mut inline.claude, keys.claude),
+                            ] {
+                                if configured
+                                    .as_deref()
+                                    .is_none_or(|value| value.trim().is_empty())
+                                {
+                                    *configured = fallback;
+                                }
+                            }
+                        }
+                        Err(error) => eprintln!("警告: {error}"),
+                    }
+                }
+                Ok(Some(config))
+            }
             Err(e) => {
                 // Display はソース行を、message() も型・列挙値エラーでは値を含む。
                 // 認証情報を転載しないよう位置だけを示し、ファイルを残して既定値を使う。
@@ -861,6 +917,43 @@ impl Config {
         }
     }
 
+    fn read_api_keys_file(path: &std::path::Path) -> Result<ApiKeys, String> {
+        let content = fs::read_to_string(path)
+            .map_err(|error| format!("api_keys_file を読み込めません。{error}"))?;
+        let content = content.strip_prefix('\u{feff}').unwrap_or(&content);
+        let mut keys = ApiKeys::default();
+        let mut openai_official = true;
+        let mut claude_official = true;
+        for entry in dotenvy::from_read_iter(content.as_bytes()) {
+            // dotenvy のエラーには、キーを含む入力行が入ることがある。
+            let (name, value) =
+                entry.map_err(|_| "api_keys_file の .env 構文エラー".to_string())?;
+            match name.as_str() {
+                ApiKeys::OPENAI_ENV => keys.openai = Some(value),
+                ApiKeys::CLAUDE_ENV => keys.claude = Some(value),
+                ApiKeys::OPENAI_BASE_ENV => {
+                    openai_official = ApiKeys::uses_official_base(&value, ApiKeys::OPENAI_BASE_URL);
+                }
+                ApiKeys::CLAUDE_BASE_ENV => {
+                    claude_official = ApiKeys::uses_official_base(&value, ApiKeys::CLAUDE_BASE_URL);
+                }
+                _ => (),
+            }
+        }
+        // ゲートウェイ用のキーを公式 API に送らない。
+        for (key, var, official) in [
+            (&mut keys.openai, ApiKeys::OPENAI_BASE_ENV, openai_official),
+            (&mut keys.claude, ApiKeys::CLAUDE_BASE_ENV, claude_official),
+        ] {
+            if !official && key.take().is_some() {
+                eprintln!(
+                    "警告: api_keys_file の {var} が公式 API と異なるため、そのファイルの対応するキーをスキップします。"
+                );
+            }
+        }
+        Ok(keys)
+    }
+
     /// プロジェクト設定を PartialConfig として読み込む
     fn load_project_partial() -> Result<Option<PartialConfig>, AppError> {
         let path = match Self::project_config_path()? {
@@ -871,7 +964,12 @@ impl Config {
         let content = fs::read_to_string(&path)
             .map_err(|e| AppError::ConfigError(format!("Failed to read project config: {}", e)))?;
 
-        match toml::from_str(&content) {
+        match toml::from_str::<PartialConfig>(&content) {
+            Ok(config) if config.api_keys.is_some() || config.api_keys_file.is_some() => {
+                Err(AppError::ConfigError(
+                    "[api_keys] と api_keys_file はグローバル設定 (~/.config/git-sc/config.toml) で指定してください。".into(),
+                ))
+            }
             Ok(config) => Ok(Some(config)),
             Err(e) => {
                 eprintln!(
@@ -984,8 +1082,11 @@ impl Config {
 # AI プロバイダーの優先順
 {apple_ai_available}
 # API で生成するには "openai-api" または "claude-api" を指定する。
-# キーは OPENAI_API_KEY / ANTHROPIC_API_KEY 環境変数に設定する。
+# キーは [api_keys] または OPENAI_API_KEY / ANTHROPIC_API_KEY 環境変数に設定する。
 {providers}
+
+# API キーを dotenv 形式のファイルから読み込む場合
+# api_keys_file = "~/.local/share/git-sc/.env"
 
 # コミットメッセージの言語
 language = "Japanese"
@@ -1093,6 +1194,12 @@ claude_api = "{claude_api_model}"
 #      ai_usage_group = "Gemini" }},
 #   "opencode",  # profile 未指定は auto-select (最も残量が多い account を採用)
 # ]
+
+# --- API キー (グローバル設定専用) ---
+# 空欄のキーは、対応する環境変数から読み込む。
+# [api_keys]
+# openai = ""
+# claude = ""
 
 # --- 開発者向け生成ログ (プロンプト改善の効果測定用) ---
 # 「どのプロンプトを渡して、どのメッセージが返ってきたか」を実行単位の JSON として
@@ -2904,6 +3011,74 @@ claude_api = "claude-project"
             config.providers[0].cooldown_key(),
             ProviderStep::from_provider("claude-api").cooldown_key()
         );
+    }
+
+    #[test]
+    fn global_api_keys_are_hidden_in_debug_and_serialized_settings() {
+        let config = Config::from_str(
+            r#"
+[api_keys]
+openai = "fixture-openai-key"
+claude = "fixture-claude-key"
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            config.api_keys.openai.as_deref(),
+            Some("fixture-openai-key")
+        );
+        assert_eq!(
+            config.api_keys.claude.as_deref(),
+            Some("fixture-claude-key")
+        );
+        assert!(!format!("{config:?}").contains("fixture-"));
+        let serialized = toml::to_string(&config).unwrap();
+        assert!(!serialized.contains("[api_keys]"));
+        assert!(!serialized.contains("fixture-"));
+    }
+
+    #[rstest::rstest]
+    #[case(".env")]
+    #[case(".env.local")]
+    #[case("shared-credentials")]
+    fn loads_api_keys_from_dotenv_with_any_file_name(#[case] file_name: &str) {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join(file_name);
+        fs::write(
+            &path,
+            concat!(
+                "\u{feff}",
+                r#"
+# Shared CLI credentials
+export OPENAI_API_KEY="fixture-openai-key"
+ANTHROPIC_API_KEY='fixture-claude-key' # Claude key
+UNRELATED_SETTING = ignored
+"#
+            ),
+        )
+        .unwrap();
+        let keys = Config::read_api_keys_file(&path).unwrap();
+        assert_eq!(keys.openai.as_deref(), Some("fixture-openai-key"));
+        assert_eq!(keys.claude.as_deref(), Some("fixture-claude-key"));
+    }
+
+    #[test]
+    fn dotenv_ignores_keys_for_custom_base_urls() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join(".env");
+        fs::write(
+            &path,
+            r#"
+OPENAI_API_KEY=fixture-gateway-key
+OPENAI_BASE_URL=https://gateway.example.com/v1
+ANTHROPIC_API_KEY=fixture-official-key
+ANTHROPIC_BASE_URL=https://api.anthropic.com/
+"#,
+        )
+        .unwrap();
+        let keys = Config::read_api_keys_file(&path).unwrap();
+        assert!(keys.openai.is_none());
+        assert_eq!(keys.claude.as_deref(), Some("fixture-official-key"));
     }
 
     /// 設定例を載せている文書。README には短い例、docs/configuration には全項目の例がある

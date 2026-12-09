@@ -33,6 +33,133 @@ fn api_provider_reports_missing_key(#[case] provider: &str, #[case] key_env: &st
 }
 
 #[rstest::rstest]
+#[case("openai-api", "openai", "OPENAI_API_KEY", "OPENAI_BASE_URL")]
+#[case("claude-api", "claude", "ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL")]
+#[cfg(unix)]
+fn global_api_key_takes_precedence_and_is_not_printed(
+    #[case] provider: &str,
+    #[case] setting: &str,
+    #[case] key_env: &str,
+    #[case] base_env: &str,
+) {
+    let dir = setup_git_repo_with_commit();
+    let config_dir = dir.path().join(".config/git-sc");
+    std::fs::create_dir_all(&config_dir).unwrap();
+    std::fs::write(
+        config_dir.join("config.toml"),
+        format!(
+            r#"[api_keys]
+{setting} = "fixture-global-key\ninvalid"
+"#
+        ),
+    )
+    .unwrap();
+    git_sc!()
+        .args(["--generate-for", "HEAD", "--provider", provider, "--debug"])
+        .env("HOME", dir.path())
+        .env(key_env, "fixture-env-key")
+        .env_remove(base_env)
+        .env("HTTPS_PROXY", "http://127.0.0.1:1")
+        .env("https_proxy", "http://127.0.0.1:1")
+        .env_remove("NO_PROXY")
+        .env_remove("no_proxy")
+        .current_dir(dir.path())
+        .assert()
+        .failure()
+        .stdout("")
+        .stderr(
+            predicate::str::contains("API キーに無効な文字が含まれています")
+                .and(predicate::str::contains("fixture-").not()),
+        );
+}
+
+#[rstest::rstest]
+#[case(
+    r#"[api_keys]
+openai = "fixture-project-key"
+"#
+)]
+#[case(r#"api_keys_file = "fixture-project-key.toml""#)]
+#[cfg(unix)]
+fn api_key_settings_in_a_project_stop_before_generation(#[case] project_config: &str) {
+    let dir = setup_git_repo_with_commit();
+    std::fs::write(dir.path().join(".git-sc"), project_config).unwrap();
+    git_sc!()
+        .args(["--all", "--yes", "--provider", "openai-api"])
+        .env("HOME", dir.path())
+        .env_remove("OPENAI_API_KEY")
+        .current_dir(dir.path())
+        .assert()
+        .failure()
+        .stdout("")
+        .stderr(
+            predicate::str::contains("グローバル設定")
+                .and(predicate::str::contains("fixture-project-key").not()),
+        );
+    let diff = std::process::Command::new("git")
+        .args(["diff", "--cached", "--name-only"])
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert!(diff.status.success());
+    assert!(diff.stdout.is_empty());
+}
+
+#[rstest::rstest]
+#[case(
+    "shared-credentials",
+    r#"
+export OPENAI_API_KEY = "fixture-file-key\ninvalid" # quoted value
+HTTPS_PROXY = "http://127.0.0.1:2"
+"#,
+    "API キーに無効な文字"
+)]
+#[case(
+    ".env",
+    r#"OPENAI_API_KEY="fixture-file-key"#,
+    "api_keys_file の .env 構文エラー"
+)]
+#[cfg(unix)]
+fn api_keys_file_is_loaded_from_the_global_config_directory(
+    #[case] file_name: &str,
+    #[case] contents: &str,
+    #[case] error: &str,
+) {
+    let dir = setup_git_repo_with_commit();
+    let config_dir = dir.path().join(".config/git-sc");
+    std::fs::create_dir_all(&config_dir).unwrap();
+    std::fs::write(
+        config_dir.join("config.toml"),
+        format!(r#"api_keys_file = "{file_name}""#),
+    )
+    .unwrap();
+    std::fs::write(config_dir.join(file_name), contents).unwrap();
+
+    git_sc!()
+        .args([
+            "--generate-for",
+            "HEAD",
+            "--provider",
+            "openai-api",
+            "--debug",
+        ])
+        .env("HOME", dir.path())
+        .env_remove("OPENAI_API_KEY")
+        .env_remove("OPENAI_BASE_URL")
+        .env("HTTPS_PROXY", "http://127.0.0.1:1")
+        .env("https_proxy", "http://127.0.0.1:1")
+        .env_remove("NO_PROXY")
+        .env_remove("no_proxy")
+        .current_dir(dir.path())
+        .assert()
+        .failure()
+        .stdout("")
+        .stderr(
+            predicate::str::contains(error).and(predicate::str::contains("fixture-file-key").not()),
+        );
+}
+
+#[rstest::rstest]
 #[case("openai-api", "OPENAI_API_KEY", "OPENAI_BASE_URL")]
 #[case("claude-api", "ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL")]
 #[cfg(unix)]
