@@ -76,7 +76,7 @@ provider_timeout_seconds = 60
 
 | Option | Description | Default |
 |--------|-------------|---------|
-| `providers` | Provider fallback chain — each entry is a provider name string **or** a `{provider, model, command, env, name}` table (see "Advanced: Provider Fallback Chain" below; `antigravity` recommended, `gemini` accepted as an alias) | `["opencode", "grok", "antigravity", "codex", "claude", "apple-intelligence"]` (`apple-intelligence` only on macOS builds with the `apple-ai` feature) |
+| `providers` | Provider fallback chain — each entry is a provider name string **or** a `{provider, model, effort, command, env, name}` table (see "Advanced: Provider Fallback Chain" below; `antigravity` recommended, `gemini` accepted as an alias) | `["opencode", "grok", "antigravity", "codex", "claude", "apple-intelligence"]` (`apple-intelligence` only on macOS builds with the `apple-ai` feature) |
 | `language` | Commit message language | `"Japanese"` |
 | `prefix_type` | Commit prefix format | Auto-detect |
 | `auto_push` | Auto-push after commit | `false` |
@@ -94,6 +94,34 @@ Omitting `[models]` uses the bundled models shown above. Set a value to `""` to 
 Provider cooldown state normalizes legacy aliases before reordering providers, so `gemini`/`agy` cooldown entries still apply to `antigravity`, and legacy `apple-ai` / `apple_intelligence` entries still apply to `apple-intelligence`. Running with `--debug` also prints a one-time notice when a legacy `gemini` provider alias is found in your config, reminding you that it is normalized to `antigravity`.
 
 Cooldown state is shared by every repository (`~/.config/git-sc/.providers-state`), while `provider_cooldown_minutes` can differ per project. Each run decides whether a step is demoted with its own value, and a failure in one repository never erases records the others rely on, so a project with a short cooldown (or `0` to turn it off) does not reset the cooldowns of other repositories. A response that is empty although the CLI exited successfully, and one cut off mid-sentence, count as a one-off bad generation and do not put the step into cooldown: an empty response moves on to the next step, and a cut-off subject is retried once on the same step before moving on.
+
+## API providers
+
+`openai-api` connects directly to the OpenAI Responses API over HTTPS, and `claude-api` connects to the Anthropic Messages API. Preview a message for staged changes with `git-sc -n -p openai-api` or `git-sc -n -p claude-api`.
+
+| Provider | API key environment variable | Model setting and default | Effort setting |
+|---|---|---|---|
+| `openai-api` | `OPENAI_API_KEY` | `models.openai_api` (`gpt-6-luna`) | `openai_api_effort` |
+| `claude-api` | `ANTHROPIC_API_KEY` | `models.claude_api` (`claude-haiku-5-5`) | `claude_api_effort` |
+
+This configuration tries the OpenAI API first, then falls back to the Claude API.
+
+```toml
+providers = ["openai-api", "claude-api"]
+openai_api_effort = "low"
+claude_api_effort = "low"
+
+[models]
+openai_api = "gpt-6-luna"
+claude_api = "claude-haiku-5-5"
+```
+
+- Export the key in the environment that launches git-sc. API steps support `provider`, `model`, `effort`, and `name`. The chain skips API steps without a key.
+- If `OPENAI_BASE_URL` or `ANTHROPIC_BASE_URL` points to a custom gateway, the corresponding API step fails before sending any data. Use the official base URL or unset the variable to use that step.
+- Claude Code inherits `ANTHROPIC_API_KEY` when it runs in the same environment and can use it for API billing. [Claude Code authentication](https://code.claude.com/docs/en/authentication)
+- A step such as `{ provider = "claude-api", model = "claude-haiku-5-5", effort = "medium" }` overrides the model and effort for that step. When you select a provider with `-p`, git-sc uses the provider-level settings in the table.
+- Omit effort or set it to `""` to use the model's default. Supported values depend on the model. [OpenAI models](https://developers.openai.com/api/docs/models), [Claude effort](https://platform.claude.com/docs/en/build-with-claude/effort)
+- The selected API receives the prompt, including the diff. Each service's API billing and data handling terms apply.
 
 ## Advanced: Provider Fallback Chain (model / account / command)
 

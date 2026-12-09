@@ -1,0 +1,418 @@
+use std::time::Duration;
+
+use serde_json::{Value, json};
+use ureq::http::HeaderValue;
+
+use crate::error::AppError;
+
+#[derive(Debug, Clone, Copy)]
+pub enum ApiProvider {
+    OpenAi,
+    Claude,
+}
+
+impl ApiProvider {
+    pub(super) fn config_key(self) -> &'static str {
+        match self {
+            Self::OpenAi => "openai-api",
+            Self::Claude => "claude-api",
+        }
+    }
+
+    pub(super) fn name(self) -> &'static str {
+        match self {
+            Self::OpenAi => "OpenAI API",
+            Self::Claude => "Claude API",
+        }
+    }
+
+    pub(super) fn endpoint(self) -> &'static str {
+        match self {
+            Self::OpenAi => "https://api.openai.com/v1/responses",
+            Self::Claude => "https://api.anthropic.com/v1/messages",
+        }
+    }
+
+    pub(super) fn key_env(self) -> &'static str {
+        match self {
+            Self::OpenAi => "OPENAI_API_KEY",
+            Self::Claude => "ANTHROPIC_API_KEY",
+        }
+    }
+
+    pub(super) fn api_key(self) -> Option<String> {
+        let key = std::env::var(self.key_env()).ok()?;
+        let key = key.trim();
+        (!key.is_empty()).then(|| key.to_owned())
+    }
+
+    pub(super) fn generate(
+        self,
+        model: &str,
+        effort: &str,
+        prompt: &str,
+        timeout: Duration,
+    ) -> Result<String, AppError> {
+        let (base_url_env, default_base) = match self {
+            Self::OpenAi => ("OPENAI_BASE_URL", "https://api.openai.com/v1"),
+            Self::Claude => ("ANTHROPIC_BASE_URL", "https://api.anthropic.com"),
+        };
+        // ゲートウェイ用のキーと差分が公式 API に送られないようにする。
+        if let Some(base_url) = std::env::var_os(base_url_env)
+            && !base_url.to_str().is_some_and(|value| {
+                let value = value.trim();
+                value.is_empty() || value.trim_end_matches('/') == default_base
+            })
+        {
+            return Err(AppError::AiProviderInputError(format!(
+                "{} を使うには {base_url_env} を解除するか {default_base} に設定してください。",
+                self.name(),
+            )));
+        }
+        let key = self.api_key().ok_or_else(|| {
+            AppError::AiProviderInputError(format!(
+                "{} を環境変数に設定してください。",
+                self.key_env()
+            ))
+        })?;
+        let agent = Self::http_agent(timeout, ureq::Proxy::try_from_env());
+        self.send_request(
+            &agent,
+            self.endpoint(),
+            &key,
+            &self.payload(model, effort, prompt),
+        )
+    }
+
+    fn payload(self, model: &str, effort: &str, prompt: &str) -> Value {
+        // 推論も出力の上限に含まれるため、深い推論を指定したときは余裕を持たせる。
+        let max_output_tokens = match effort {
+            "high" | "xhigh" | "max" => 16_384,
+            _ => 4096,
+        };
+        match self {
+            Self::OpenAi => {
+                let mut body = json!({
+                    "model": model,
+                    "input": prompt,
+                    "store": false,
+                    "max_output_tokens": max_output_tokens,
+                });
+                if !effort.is_empty() {
+                    body["reasoning"] = json!({ "effort": effort });
+                }
+                body
+            }
+            Self::Claude => {
+                let mut body = json!({
+                    "model": model,
+                    "messages": [{ "role": "user", "content": prompt }],
+                    "max_tokens": max_output_tokens,
+                });
+                if !effort.is_empty() {
+                    body["output_config"] = json!({ "effort": effort });
+                }
+                body
+            }
+        }
+    }
+
+    fn http_agent(timeout: Duration, proxy: Option<ureq::Proxy>) -> ureq::Agent {
+        ureq::Agent::config_builder()
+            .timeout_global(Some(timeout))
+            .max_redirects(0)
+            .http_status_as_error(false)
+            .proxy(proxy)
+            .build()
+            .new_agent()
+    }
+
+    fn send_request(
+        self,
+        agent: &ureq::Agent,
+        endpoint: &str,
+        key: &str,
+        payload: &Value,
+    ) -> Result<String, AppError> {
+        let (header, value) = match self {
+            Self::OpenAi => ("authorization", format!("Bearer {key}")),
+            Self::Claude => ("x-api-key", key.to_owned()),
+        };
+        let mut value = HeaderValue::from_str(&value).map_err(|_| {
+            AppError::AiProviderInputError(format!(
+                "{} に無効な値が設定されています。",
+                self.key_env()
+            ))
+        })?;
+        value.set_sensitive(true);
+        let request = agent.post(endpoint).header(header, value);
+        let request = match self {
+            Self::OpenAi => request,
+            Self::Claude => request.header("anthropic-version", "2026-10-21"),
+        };
+
+        // エラー本文・ヘッダー・HTTP クライアントの詳細はログに渡さない。
+        let mut response = request
+            .header("content-type", "application/json")
+            .send(payload.to_string())
+            .map_err(|error| self.transport_error(error))?;
+        let status = response.status();
+        if !status.is_success() {
+            let message = format!("{} returned HTTP {}", self.name(), status.as_u16());
+            return Err(match status.as_u16() {
+                400 | 413 | 422 => AppError::AiProviderInputError(message),
+                _ => AppError::AiProviderError(message),
+            });
+        }
+        let bytes = response
+            .body_mut()
+            .with_config()
+            .limit(2 * 1024 * 1024)
+            .read_to_vec()
+            .map_err(|error| self.transport_error(error))?;
+        let body = serde_json::from_slice(&bytes).map_err(|_| {
+            AppError::AiProviderError(format!("{} returned invalid JSON", self.name()))
+        })?;
+        self.response_text(&body)
+    }
+
+    fn transport_error(self, error: ureq::Error) -> AppError {
+        let reason = match error {
+            ureq::Error::Timeout(_) => "request timed out",
+            _ => "HTTP request failed",
+        };
+        AppError::AiProviderError(format!("{} {reason}", self.name()))
+    }
+
+    fn response_text(self, body: &Value) -> Result<String, AppError> {
+        let incomplete = || {
+            AppError::AiProviderInputError(format!("{} did not complete the message", self.name()))
+        };
+        let invalid =
+            || AppError::AiProviderError(format!("{} returned an invalid response", self.name()));
+        let blocks: Vec<&Value> = match self {
+            Self::OpenAi => {
+                match body["status"].as_str() {
+                    Some("completed") => (),
+                    Some("incomplete") => return Err(incomplete()),
+                    _ => return Err(invalid()),
+                }
+                body["output"]
+                    .as_array()
+                    .ok_or_else(invalid)?
+                    .iter()
+                    .filter(|item| {
+                        item["type"] == "message"
+                            && item["role"] == "assistant"
+                            && item["phase"] != "commentary"
+                    })
+                    .filter_map(|item| item["content"].as_array())
+                    .flatten()
+                    .collect()
+            }
+            Self::Claude => {
+                if body["type"] != "message" {
+                    return Err(invalid());
+                }
+                if body["stop_reason"] != "end_turn" {
+                    return Err(incomplete());
+                }
+                body["content"]
+                    .as_array()
+                    .ok_or_else(invalid)?
+                    .iter()
+                    .collect()
+            }
+        };
+
+        let text_type = match self {
+            Self::OpenAi => "output_text",
+            Self::Claude => "text",
+        };
+        let mut text = String::new();
+        for block in blocks {
+            if block["type"] == "refusal" {
+                return Err(incomplete());
+            }
+            if block["type"] == text_type {
+                text.push_str(block["text"].as_str().ok_or_else(invalid)?);
+            }
+        }
+        if text.trim().is_empty() {
+            return Err(AppError::AiProviderEmptyResponse(format!(
+                "{} returned an empty response",
+                self.name()
+            )));
+        }
+        Ok(text)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+    use std::thread;
+
+    #[rstest::rstest]
+    #[case(
+        ApiProvider::OpenAi,
+        "/v1/responses",
+        "authorization: Bearer mock-key",
+        json!({"status":"completed","output":[
+            {"type":"reasoning"},
+            {"type":"message","role":"assistant","phase":"commentary","content":[
+                {"type":"output_text","text":"I will inspect the diff."}
+            ]},
+            {"type":"message","role":"assistant","phase":"final_answer","content":[
+                {"type":"output_text","text":"<commit>fix: "},
+                {"type":"output_text","text":"空の応答を処理する</commit>"}
+            ]}
+        ]})
+    )]
+    #[case(
+        ApiProvider::Claude,
+        "/v1/messages",
+        "x-api-key: mock-key",
+        json!({"type":"message","stop_reason":"end_turn","content":[
+            {"type":"thinking","thinking":"internal reasoning"},
+            {"type":"text","text":"<commit>fix: 空の応答を処理する</commit>"}
+        ]})
+    )]
+    fn api_sends_authenticated_request_and_reads_only_final_text(
+        #[case] provider: ApiProvider,
+        #[case] path: &str,
+        #[case] auth_header: &str,
+        #[case] reply: Value,
+    ) {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let endpoint = format!("http://{}{path}", listener.local_addr().unwrap());
+        let (result, (headers, body)) = thread::scope(|scope| {
+            let server = scope.spawn(|| mock_response(listener, "200 OK", "", &reply.to_string()));
+            let agent = ApiProvider::http_agent(Duration::from_secs(5), None);
+            let result = provider.send_request(
+                &agent,
+                &endpoint,
+                "mock-key",
+                &provider.payload("test-model", "high", "変更差分"),
+            );
+            (result, server.join().unwrap())
+        });
+
+        assert_eq!(result.unwrap(), "<commit>fix: 空の応答を処理する</commit>");
+        assert!(headers.starts_with(&format!("POST {path} HTTP/1.1\r\n")));
+        assert!(headers.lines().any(|line| line == auth_header), "{headers}");
+        assert_eq!(body["model"], "test-model");
+        match provider {
+            ApiProvider::OpenAi => {
+                assert_eq!(body["input"], "変更差分");
+                assert_eq!(body["reasoning"]["effort"], "high");
+                assert_eq!(body["store"], false);
+                assert!(
+                    provider
+                        .payload("test-model", "", "prompt")
+                        .get("reasoning")
+                        .is_none()
+                );
+            }
+            ApiProvider::Claude => {
+                assert!(
+                    headers
+                        .lines()
+                        .any(|line| line == "anthropic-version: 2026-10-21")
+                );
+                assert_eq!(body["messages"][0]["content"], "変更差分");
+                assert_eq!(body["output_config"]["effort"], "high");
+                assert!(
+                    provider
+                        .payload("test-model", "", "prompt")
+                        .get("output_config")
+                        .is_none()
+                );
+            }
+        }
+    }
+
+    #[rstest::rstest]
+    #[case("302 Found", "302")]
+    #[case("401 Unauthorized", "401")]
+    #[case("429 Too Many Requests", "429")]
+    fn api_errors_return_status_without_echoing_the_response(
+        #[case] status_line: &str,
+        #[case] status_code: &str,
+    ) {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let endpoint = format!("http://{}/v1/messages", listener.local_addr().unwrap());
+        let err = thread::scope(|scope| {
+            let server = scope.spawn(|| {
+                mock_response(
+                    listener,
+                    status_line,
+                    "Location: http://127.0.0.1:1/\r\n",
+                    r#"{"error":"private response text"}"#,
+                )
+            });
+            let agent = ApiProvider::http_agent(Duration::from_secs(5), None);
+            let result =
+                ApiProvider::Claude.send_request(&agent, &endpoint, "mock-key", &json!({}));
+            server.join().unwrap();
+            result.unwrap_err()
+        });
+        assert_eq!(
+            err.to_string(),
+            format!("Claude API returned HTTP {status_code}")
+        );
+    }
+
+    #[rstest::rstest]
+    #[case(ApiProvider::OpenAi, json!({"status":"incomplete","output":[]}))]
+    #[case(ApiProvider::Claude, json!({"type":"message","stop_reason":"max_tokens","content":[{"type":"text","text":"A truncated message"}]}))]
+    #[case(ApiProvider::Claude, json!({"type":"message","stop_reason":"refusal","content":[{"type":"text","text":"I cannot help."}]}))]
+    fn incomplete_or_refused_responses_are_rejected(
+        #[case] provider: ApiProvider,
+        #[case] body: Value,
+    ) {
+        assert!(matches!(
+            provider.response_text(&body),
+            Err(AppError::AiProviderInputError(_))
+        ));
+    }
+
+    fn mock_response(
+        listener: TcpListener,
+        status: &str,
+        extra_headers: &str,
+        reply: &str,
+    ) -> (String, Value) {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut reader = BufReader::new(&mut stream);
+        let mut headers = String::new();
+        let mut length = 0;
+        loop {
+            let mut line = String::new();
+            assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+            if line == "\r\n" {
+                break;
+            }
+            if let Some((name, value)) = line.split_once(':')
+                && name.eq_ignore_ascii_case("content-length")
+            {
+                length = value.trim().parse().unwrap();
+            }
+            headers.push_str(&line);
+        }
+        let mut body = vec![0; length];
+        reader.read_exact(&mut body).unwrap();
+        write!(
+            stream,
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{extra_headers}Connection: close\r\n\r\n{reply}",
+            reply.len(),
+        )
+        .unwrap();
+        (headers, serde_json::from_slice(&body).unwrap())
+    }
+}

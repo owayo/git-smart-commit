@@ -232,6 +232,7 @@ impl AiService {
             AiProvider::AppleIntelligence => {
                 format!("echo '{}' | {env_prefix}{bin}", escaped_prompt)
             }
+            AiProvider::Api(_) => unreachable!("API providers do not have a CLI command"),
         }
     }
 
@@ -407,6 +408,7 @@ impl AiService {
                     "Apple Intelligence requires the apple-ai feature flag".to_string(),
                 ));
             }
+            AiProvider::Api(_) => unreachable!("API providers do not have a CLI command"),
         };
 
         // 完成したコマンドを検査し、設定値に加えて -f / --prompt-file / -o の

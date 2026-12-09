@@ -16,6 +16,79 @@ macro_rules! git_sc {
 }
 
 #[rstest::rstest]
+#[case("openai-api", "OPENAI_API_KEY")]
+#[case("claude-api", "ANTHROPIC_API_KEY")]
+#[cfg(unix)]
+fn api_provider_reports_missing_key(#[case] provider: &str, #[case] key_env: &str) {
+    let dir = setup_git_repo_with_commit();
+    git_sc!()
+        .args(["--generate-for", "HEAD", "--provider", provider])
+        .env("HOME", dir.path())
+        .env_remove(key_env)
+        .current_dir(dir.path())
+        .assert()
+        .failure()
+        .stdout("")
+        .stderr(predicate::str::contains(key_env));
+}
+
+#[rstest::rstest]
+#[case("openai-api", "OPENAI_API_KEY", "OPENAI_BASE_URL")]
+#[case("claude-api", "ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL")]
+#[cfg(unix)]
+fn api_provider_refuses_to_send_a_gateway_key_to_the_official_endpoint(
+    #[case] provider: &str,
+    #[case] key_env: &str,
+    #[case] base_url_env: &str,
+) {
+    let dir = setup_git_repo_with_commit();
+    git_sc!()
+        .args(["--generate-for", "HEAD", "--provider", provider, "--debug"])
+        .env("HOME", dir.path())
+        .env(key_env, "fixture-gateway-key")
+        .env(base_url_env, "https://gateway.example.com")
+        .env("HTTPS_PROXY", "http://127.0.0.1:1")
+        .env_remove("NO_PROXY")
+        .env_remove("no_proxy")
+        .current_dir(dir.path())
+        .assert()
+        .failure()
+        .stdout("")
+        .stderr(
+            predicate::str::contains(base_url_env)
+                .and(predicate::str::contains("fixture-gateway-key").not())
+                .and(predicate::str::contains("gateway.example.com").not()),
+        );
+}
+
+#[test]
+#[cfg(unix)]
+fn api_chain_uses_the_next_provider_after_missing_and_invalid_keys() {
+    let dir = setup_git_repo_with_commit();
+    let path = setup_fake_opencode_path(&dir);
+    std::fs::write(
+        dir.path().join(".git-sc"),
+        r#"providers = ["openai-api", "claude-api", "opencode"]"#,
+    )
+    .unwrap();
+    git_sc!()
+        .args(["--generate-for", "HEAD", "--debug"])
+        .env("HOME", dir.path())
+        .env("PATH", path)
+        .env_remove("OPENAI_API_KEY")
+        .env("ANTHROPIC_API_KEY", "fixture-key\ninvalid")
+        .env_remove("ANTHROPIC_BASE_URL")
+        .current_dir(dir.path())
+        .assert()
+        .success()
+        .stdout("feat: quiet integration test\n")
+        .stderr(
+            predicate::str::contains("POST https://api.anthropic.com/v1/messages")
+                .and(predicate::str::contains("fixture-key").not()),
+        );
+}
+
+#[rstest::rstest]
 #[case("", "refused", 2, true)]
 #[case("", "still-refused", 2, false)]
 #[case("", "authentication", 1, false)]

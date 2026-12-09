@@ -73,7 +73,7 @@ Root commit diffs are read with `git show --root`, so `log.showRoot = false` doe
 
 | Option | Short | Description |
 |--------|-------|-------------|
-| `--provider` | `-p` | Use specific AI provider (antigravity, codex, claude, opencode, grok, apple-intelligence). The legacy name `gemini` is accepted as a backward-compatible alias for `antigravity`. |
+| `--provider` | `-p` | Use specific AI provider (openai-api, claude-api, antigravity, codex, claude, opencode, grok, apple-intelligence). The legacy name `gemini` is accepted as a backward-compatible alias for `antigravity`. |
 | `--lang` | `-l` | Override commit message language |
 
 ### Debug & Info

@@ -5,6 +5,7 @@
 // provider_command: プロバイダー別のコマンド構築・デバッグ表示
 // process: サブプロセス実行(タイムアウト・並行 I/O)と出力解釈
 // apple: Apple Intelligence ネイティブ呼び出し (macOS + apple-ai feature 限定)
+mod api;
 #[cfg(all(target_os = "macos", feature = "apple-ai"))]
 mod apple;
 mod process;

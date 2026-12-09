@@ -687,6 +687,7 @@ impl AiService {
                     .unwrap_or("Apple Intelligence request failed")
                     .to_string()
             }
+            AiProvider::Api(_) => unreachable!("API providers do not have subprocess output"),
         }
     }
 }

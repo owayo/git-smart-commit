@@ -75,7 +75,7 @@ provider_timeout_seconds = 60
 
 | オプション | 説明 | 既定値 |
 |-----------|------|-----------|
-| `providers` | プロバイダーのフォールバックチェーン。各要素はプロバイダー名の文字列、または `{provider, model, command, env, name}` テーブル（下記「応用: プロバイダーフォールバックチェーン」を参照。`antigravity` を推奨、`gemini` も後方互換で受理） | `["opencode", "grok", "antigravity", "codex", "claude", "apple-intelligence"]`（`apple-intelligence` は `apple-ai` 機能付きでビルドした macOS 版のみ） |
+| `providers` | プロバイダーのフォールバックチェーン。各要素はプロバイダー名の文字列、または `{provider, model, effort, command, env, name}` テーブル（下記「応用: プロバイダーフォールバックチェーン」を参照。`antigravity` を推奨、`gemini` も後方互換で受理） | `["opencode", "grok", "antigravity", "codex", "claude", "apple-intelligence"]`（`apple-intelligence` は `apple-ai` 機能付きでビルドした macOS 版のみ） |
 | `language` | コミットメッセージの言語 | `"Japanese"` |
 | `prefix_type` | コミットプレフィックス形式 | 自動検出 |
 | `auto_push` | コミット後に自動プッシュ | `false` |
@@ -93,6 +93,34 @@ provider_timeout_seconds = 60
 プロバイダーを並び替える前に、クールダウン状態に残っている旧エイリアスを正規化します。そのため、`gemini` / `agy` のクールダウンは `antigravity` に、旧 `apple-ai` / `apple_intelligence` のキーは `apple-intelligence` に、引き続き適用されます。`--debug` 付きで実行すると、設定の `providers` に旧 `gemini` エイリアスが残っている場合は、「`antigravity` に正規化される」という注意が 1 回だけ表示されます。
 
 クールダウンの状態は全リポジトリで共有します（`~/.config/git-sc/.providers-state`）。一方、`provider_cooldown_minutes` はプロジェクトごとに変えられます。ステップの優先度を下げるかどうかは、実行ごとにそのリポジトリの値で判定します。あるリポジトリでの失敗が、ほかのリポジトリの使う記録を消すことはありません。そのため、短いクールダウン（無効にする `0` を含む）を設定したプロジェクトがあっても、ほかのリポジトリのクールダウンは解除されません。CLI が正常終了したのに空だった応答と、文の途中で切れた応答は、1 回限りの生成の失敗として扱い、そのステップをクールダウンに入れません。空の応答なら次のステップへ進み、途中で切れた件名なら同じステップで 1 回だけ生成し直してから次へ進みます。
+
+## API プロバイダー
+
+`openai-api` は OpenAI Responses API、`claude-api` は Anthropic Messages API に HTTPS で接続します。`git-sc -n -p openai-api` や `git-sc -n -p claude-api` で、ステージ済みの変更からメッセージを生成してプレビューできます。
+
+| プロバイダー | API キーの環境変数 | モデル設定と既定モデル | effort 設定 |
+|---|---|---|---|
+| `openai-api` | `OPENAI_API_KEY` | `models.openai_api`（`gpt-6-luna`） | `openai_api_effort` |
+| `claude-api` | `ANTHROPIC_API_KEY` | `models.claude_api`（`claude-haiku-5-5`） | `claude_api_effort` |
+
+次の設定では OpenAI API を先に試し、失敗したら Claude API に進みます。
+
+```toml
+providers = ["openai-api", "claude-api"]
+openai_api_effort = "low"
+claude_api_effort = "low"
+
+[models]
+openai_api = "gpt-6-luna"
+claude_api = "claude-haiku-5-5"
+```
+
+- git-sc を起動するシェルで、API キーを環境変数に設定します。API のステップで使える設定は `provider`、`model`、`effort`、`name` です。キーが未設定のステップはスキップします。
+- `OPENAI_BASE_URL` や `ANTHROPIC_BASE_URL` が独自のゲートウェイを指す場合、その API ステップは送信前に失敗します。公式 API を使う場合は、該当する変数を解除するか公式のベース URL を設定してください。
+- 同じ環境で Claude Code を起動すると、Claude Code も `ANTHROPIC_API_KEY` を引き継ぎ、API 課金で動作する場合があります。[Claude Code の認証](https://code.claude.com/docs/en/authentication)
+- `providers` に `{ provider = "claude-api", model = "claude-haiku-5-5", effort = "medium" }` と書くと、そのステップのモデルと effort を上書きできます。`-p` でプロバイダーを選択した場合は、上の表にあるプロバイダー別の設定を使います。
+- effort を省略するか `""` を指定すると、モデル側の既定値を使います。利用可能な値はモデルごとに異なります。[OpenAI モデル一覧](https://developers.openai.com/api/docs/models)、[Claude の effort](https://platform.claude.com/docs/en/build-with-claude/effort)
+- 差分を含むプロンプトは、選択した API に送信されます。API の利用料金とデータの取り扱いには、各サービスの契約が適用されます。
 
 ## 応用: プロバイダーフォールバックチェーン（モデル/アカウント/コマンド）
 

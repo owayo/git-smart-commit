@@ -23,6 +23,8 @@ dirs = "7.0.0"
 ignore = "0.4.34"
 shellexpand = "3.1.2"
 chrono = { version = "0.4.45", default-features = false, features = ["clock", "std"] }
+# Keep the ring-based TLS defaults across the release build targets.
+ureq = { version = "~3.5.2", default-features = false, features = ["rustls"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 fm-rs = { version = "=0.3.0", optional = true }
