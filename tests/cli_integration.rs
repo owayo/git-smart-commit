@@ -2010,6 +2010,29 @@ fn test_unreadable_ignore_file_aborts_instead_of_sending_diff() {
 // rebase 進行中は reword を拒否する
 // ============================================================
 
+#[rstest::rstest]
+#[case("rebase-apply")]
+#[case("rebase-merge")]
+fn reword_detects_rebase_in_a_git_dir_with_leading_space(#[case] marker: &str) {
+    let dir = setup_git_repo_with_commit();
+    let repo = dir.path();
+    let git_dir = " git-data";
+    std::fs::rename(repo.join(".git"), repo.join(git_dir)).unwrap();
+    let marker_path = repo.join(git_dir).join(marker);
+    std::fs::create_dir(&marker_path).unwrap();
+
+    // 対象の解決より先に進行中の rebase を検出する。
+    git_sc!()
+        .args(["--reword", "missing-ref", "--dry-run"])
+        .current_dir(repo)
+        .env("GIT_DIR", git_dir)
+        .env("GIT_WORK_TREE", ".")
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("rebaseが進行中です"));
+    assert!(marker_path.is_dir());
+}
+
 #[test]
 fn test_reword_refuses_while_another_rebase_is_in_progress() {
     // reword は失敗した rebase を必ず `git rebase --abort` で終わらせるため、

@@ -1343,7 +1343,7 @@ impl App {
         // マージ判定が先に位置算出を行うため、そちらに落ちると rebase 中の detached HEAD
         // のせいで「対象が履歴上に無い」= InvalidRewordTarget という無関係な理由が
         // 表示されてしまう。原因が分かるエラーを出すために入口で判定する。
-        if self.git.rebase_in_progress() {
+        if self.git.rebase_in_progress()? {
             return Err(AppError::RebaseInProgress);
         }
 
