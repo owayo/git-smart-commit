@@ -907,6 +907,47 @@ fn read_provider_state(home: &std::path::Path) -> String {
     std::fs::read_to_string(home.join(".config/git-sc/.providers-state")).unwrap_or_default()
 }
 
+#[cfg(unix)]
+#[rstest::rstest]
+#[case("テスト: 境界値を追加")]
+#[case("境界値を追加")]
+fn test_conventional_prefix_retries_before_fallback(#[case] reply: &str) {
+    let dir = setup_git_repo_with_commit();
+    let path = setup_fake_opencode_path(&dir);
+    let config_dir = enable_dev_log_with_opencode(dir.path());
+    std::fs::write(
+        dir.path().join(".git-sc"),
+        r#"prefix_type = "conventional"
+providers = [{ provider = "opencode", command = ["sh", "reply.sh"] }, "opencode"]"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("reply.sh"),
+        "printf '<commit>%s</commit>\\n' \"$REPLY\"\n",
+    )
+    .unwrap();
+
+    git_sc!()
+        .args(["--generate-for", "HEAD"])
+        .env("REPLY", reply)
+        .env("PATH", path)
+        .env("HOME", dir.path())
+        .env("XDG_CONFIG_HOME", dir.path())
+        .current_dir(dir.path())
+        .assert()
+        .success()
+        .stdout("feat: quiet integration test\n");
+
+    let record = read_single_dev_log(&config_dir);
+    let attempts = record["attempts"].as_array().unwrap();
+    assert_eq!(attempts.len(), 3);
+    for (attempt, decision) in attempts.iter().zip(["retry", "fallback"]) {
+        assert_eq!(attempt["decision"], decision);
+        assert_eq!(attempt["findings"], serde_json::json!(["missing-prefix"]));
+    }
+    assert_eq!(attempts[2]["decision"], "accepted");
+}
+
 #[rstest::rstest]
 #[case("変更を確認\nこのまま進めます", false, "multiline")]
 #[case("fix: 入力を確認。", true, "punctuation")]

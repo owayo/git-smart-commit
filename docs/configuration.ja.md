@@ -52,6 +52,12 @@ auto_push = true
 # 値: "low"（デフォルト）/ "medium" / "high" / "xhigh" / "" (codex 既定動作を使う場合は空文字列)
 codex_reasoning_effort = "low"
 
+# プロバイダークールダウン（分）
+provider_cooldown_minutes = 60
+
+# プロバイダータイムアウト（秒）
+provider_timeout_seconds = 60
+
 # モデル設定
 # Antigravity のモデル名は `agy models` で確認できます。表示名と slug の両方に対応します。
 # 空文字列なら --model を省略します。旧キー gemini も使えます。
@@ -59,16 +65,10 @@ codex_reasoning_effort = "low"
 # 空文字列なら `-m` を省略し grok 自身の既定モデルに委ねます。
 [models]
 antigravity = "gemini-4-hydrogen-low"
-codex = "gpt-6-luna"
+codex = "gpt-5.6-luna"
 claude = "haiku"
-opencode = "opencode/deepseek-v4.1-flash-free"
-grok = "grok-4.5"
-
-# プロバイダークールダウン（分）
-provider_cooldown_minutes = 60
-
-# プロバイダータイムアウト（秒）
-provider_timeout_seconds = 60
+opencode = "opencode/big-pickle"
+grok = ""
 ```
 
 ## 設定オプション
@@ -153,8 +153,8 @@ ANTHROPIC_API_KEY="your-anthropic-api-key"
 ```toml
 providers = [
   # 同じプロバイダー・別アカウント(env で CODEX_HOME / CLAUDE_CONFIG_DIR を切替)
-  { provider = "codex", model = "gpt-6-luna", env = { CODEX_HOME = "~/.codex" } },       # アカウント1
-  { provider = "codex", model = "gpt-6-luna", env = { CODEX_HOME = "~/.codex-work" } },  # アカウント2
+  { provider = "codex", model = "gpt-5.6-luna", env = { CODEX_HOME = "~/.codex" } },       # アカウント1
+  { provider = "codex", model = "gpt-5.6-luna", env = { CODEX_HOME = "~/.codex-work" } },  # アカウント2
   # 同じプロバイダー・別モデル系統(クォータが別)
   { provider = "antigravity", model = "gemini-4-hydrogen-low" },
   { provider = "antigravity", model = "<agy models で確認した別のモデル>" },
@@ -189,6 +189,8 @@ providers = [
 | `emoji` | `✨ add new feature` | 絵文字形式 |
 | `plain` | `Add new feature` | プレフィックスなし |
 | `none` | `Add new feature` | プレフィックスなし（`plain` と同じ） |
+
+`conventional` を指定すると、git-sc は件名の先頭に英語の種別とコロン、空白があるかを確認します。スコープと破壊的変更を示す `!` も使えます。種別の翻訳や欠落を検出すると、同じモデルで一度だけ再生成します。再び失敗すると次のステップに進みます。履歴からの自動判定では種別を必須にしません。
 
 ## プレフィックスルール
 

@@ -198,13 +198,15 @@ auto_push = true                 # Run git push after a successful commit (defau
 
 [models]
 antigravity = "gemini-4-hydrogen-low"
-codex = "gpt-6-luna"
+codex = "gpt-5.6-luna"
 claude = "haiku"
-opencode = "opencode/deepseek-v4.1-flash-free"                    # "" leaves the choice to the CLI's own default
-grok = "grok-4.5"
+opencode = "opencode/big-pickle"
+grok = ""                       # Let the Grok CLI choose the model
 ```
 
-- Existing config files are not rewritten when a default changes. After a Codex CLI update, check that `models.codex` still names a model Codex serves: a removed model fails every call and silently drops Codex out of the chain.
+- OpenCode runs first by default. During the free period, Big Pickle may use submitted diffs to improve the model. Review [OpenCode's data policy](https://opencode.ai/docs/console/models/#privacy) and adjust `providers` or `models.opencode` as needed.
+- Existing configuration files stay unchanged. When a CLI reports that a model is unavailable, git-sc tries the bundled model and then the CLI default, skipping duplicate choices.
+- With `prefix_type = "conventional"`, git-sc keeps the type in English (for example, `fix:` or `feat(scope):`) and generates the description and body in the requested language.
 - Invalid configuration produces a warning with the file path and error location, without quoting settings or parser messages that could contain credentials. Invalid global settings fall back to defaults; invalid project settings fall back to global settings.
 - A project `.git-sc` can name executables for git-sc to run (`providers[].command`, `prefix_scripts[].script`, `ai_usage.command`). Review it before running git-sc in a repository you do not trust.
 - Files matching `.git-sc-ignore` patterns (gitignore syntax, at the repository root) send only their paths to the AI; their contents are omitted. Messages can be generated even when every changed file matches.
