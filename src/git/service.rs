@@ -325,29 +325,32 @@ impl GitService {
 
     /// Gitリポジトリのルートディレクトリを取得
     pub fn get_git_root(&self) -> Option<PathBuf> {
-        let mut output = Command::new("git")
-            .args(["rev-parse", "--show-toplevel"])
-            .current_dir(&self.repo_path)
-            .output()
-            .ok()?;
+        self.rev_parse_path("--show-toplevel").ok()
+    }
+
+    /// Git が返したパスから出力用の改行だけを取り除く。
+    fn rev_parse_path(&self, option: &str) -> Result<PathBuf, AppError> {
+        let mut output = self.git_output(&["rev-parse", option])?;
         if !output.status.success() {
-            return None;
+            return Err(Self::git_failure(&output));
         }
         // Git が付ける LF だけを除去する。trim() はパス末尾の空白や改行まで壊す。
         if output.stdout.last() == Some(&b'\n') {
             output.stdout.pop();
         }
         if output.stdout.is_empty() {
-            return None;
+            return Err(AppError::GitError(format!(
+                "git rev-parse {option} が空のパスを返しました"
+            )));
         }
         #[cfg(unix)]
         {
             use std::os::unix::ffi::OsStringExt;
-            Some(PathBuf::from(std::ffi::OsString::from_vec(output.stdout)))
+            Ok(PathBuf::from(std::ffi::OsString::from_vec(output.stdout)))
         }
         #[cfg(not(unix))]
         {
-            Some(PathBuf::from(
+            Ok(PathBuf::from(
                 String::from_utf8_lossy(&output.stdout).as_ref(),
             ))
         }
@@ -1343,7 +1346,13 @@ impl GitService {
 
     /// ベースからHEADまでのコミット数を取得
     pub fn count_commits_from_base(&self, base: &str) -> Result<usize, AppError> {
-        let count_str = self.run_git(&["rev-list", "--count", &format!("{}..HEAD", base)])?;
+        let count_str = self.run_git(&[
+            "rev-list",
+            "--count",
+            "--end-of-options",
+            &format!("{}..HEAD", base),
+            "--",
+        ])?;
         count_str
             .parse()
             .map_err(|_| AppError::GitError("Failed to parse commit count".to_string()))
@@ -1487,20 +1496,18 @@ impl GitService {
     ///
     /// `git rebase -i`(merge backend)は `rebase-merge`、`git rebase --apply` や
     /// `git am` は `rebase-apply` を作る。どちらが残っていても新しい rebase は開始できない。
-    /// 位置は worktree ごとに変わる(linked worktree では `.git/worktrees/<name>/` 配下)ため、
-    /// `.git` を直接組み立てず `git rev-parse --git-path` に解決させる。
-    ///
-    /// 検出は「開始前の門番」として使う。開始せずに止めることで、失敗時の
-    /// `git rebase --abort` が常に自分の rebase だけを対象にできる。
-    pub fn rebase_in_progress(&self) -> bool {
-        ["rebase-merge", "rebase-apply"].iter().any(|name| {
-            self.try_run_git(&["rev-parse", "--git-path", name])
-                // `--git-path` は cwd 基準の相対パスを返すことがある。
-                // git コマンドは repo_path を cwd として実行しているので、そこを基準に解決する
-                // (絶対パスが返った場合は join がそちらを優先するため、どちらでも正しい)。
-                .map(|path| self.repo_path.join(path).exists())
-                .unwrap_or(false)
-        })
+    /// linked worktree には個別の Git ディレクトリがある。共有ディレクトリではなく、
+    /// 現在の作業ツリーの管理ディレクトリを調べる。確認できなければ書き換えを中止する。
+    pub fn rebase_in_progress(&self) -> Result<bool, AppError> {
+        let git_dir = self.rev_parse_path("--absolute-git-dir")?;
+        for name in ["rebase-merge", "rebase-apply"] {
+            if git_dir.join(name).try_exists().map_err(|e| {
+                AppError::GitError(format!("{name} の有無を確認できませんでした: {e}"))
+            })? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// 指定されたコミットハッシュの差分を取得
@@ -1617,6 +1624,7 @@ impl GitService {
             "--first-parent",
             "--end-of-options",
             &format!("{}..HEAD", hash),
+            "--",
         ])?;
         let count: usize = count_str
             .parse()
@@ -1631,7 +1639,7 @@ impl GitService {
         // 位置算出より先に rebase 進行中を弾く。rebase 中の HEAD は detached で
         // 別の位置を指すため、先に位置を求めると「履歴外」を意味する
         // InvalidRewordTarget が返り、本当の原因（rebase 中）が見えなくなる。
-        if self.rebase_in_progress() {
+        if self.rebase_in_progress()? {
             return Err(AppError::RebaseInProgress);
         }
 
@@ -1656,7 +1664,7 @@ impl GitService {
         // (コンフリクト解決の途中経過を含む)を破棄してしまう。
         // amend 経路(n == 1)でも rebase 中の HEAD は detached で意図しない位置を
         // 指すため、同じくここで弾く。
-        if self.rebase_in_progress() {
+        if self.rebase_in_progress()? {
             return Err(AppError::RebaseInProgress);
         }
 
@@ -1780,7 +1788,7 @@ impl GitService {
         // 始めていると、後段の無条件 abort がその rebase を壊す。ここまで詰めても
         // 「確認してから git が rebase ディレクトリを作るまで」の窓は原理的に残るが、
         // git 側に外から取れるロックが無いのでこれが実務上の下限。
-        if self.rebase_in_progress() {
+        if self.rebase_in_progress()? {
             return Err(AppError::RebaseInProgress);
         }
 
@@ -2431,6 +2439,20 @@ index 1234567..abcdefg 100644
     // ============================================================
     // count_commits_from_base のテスト
     // ============================================================
+
+    #[test]
+    fn revision_counts_ignore_a_file_named_like_the_range() {
+        let dir = setup_temp_git_repo();
+        let repo = dir.path();
+        run_git_in(repo, &["commit", "--allow-empty", "-m", "first"]);
+        let base = git_output_in(repo, &["rev-parse", "HEAD"]);
+        run_git_in(repo, &["commit", "--allow-empty", "-m", "second"]);
+        std::fs::write(repo.join(format!("{base}..HEAD")), "fixture").unwrap();
+
+        let service = GitService::with_repo_path(repo.to_owned());
+        assert_eq!(service.count_commits_from_base(&base).unwrap(), 1);
+        assert_eq!(service.get_commit_position_by_hash(&base).unwrap(), 2);
+    }
 
     #[test]
     fn test_count_commits_from_base_same() {
@@ -3986,7 +4008,7 @@ index 555..666 100644
             git_output_in(repo, &["log", "--format=%s"]),
             expected.join("\n")
         );
-        assert!(!service.rebase_in_progress());
+        assert!(!service.rebase_in_progress().unwrap());
     }
 
     #[test]
@@ -5983,9 +6005,35 @@ Binary files /dev/null and b/script.bin differ"#;
         let service = GitService::with_repo_path(temp_dir.path().to_path_buf());
 
         assert!(
-            service.rebase_in_progress(),
+            service.rebase_in_progress().unwrap(),
             "コンフリクトで停止した rebase を検出できるべき"
         );
+    }
+
+    #[test]
+    fn rebase_check_propagates_git_directory_lookup_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = GitService::with_repo_path(dir.path().to_owned());
+        assert!(matches!(
+            service.rebase_in_progress(),
+            Err(AppError::GitError(_))
+        ));
+    }
+
+    #[test]
+    fn rebase_check_uses_the_current_worktrees_git_directory() {
+        let dir = setup_temp_git_repo();
+        let repo = dir.path();
+        run_git_in(repo, &["commit", "--allow-empty", "-m", "root"]);
+        run_git_in(repo, &["worktree", "add", "--detach", "secondary", "HEAD"]);
+        let linked = repo.join("secondary");
+        let git_dir = git_output_in(&linked, &["rev-parse", "--absolute-git-dir"]);
+        std::fs::create_dir(Path::new(&git_dir).join("rebase-apply")).unwrap();
+
+        let main = GitService::with_repo_path(repo.to_owned());
+        let secondary = GitService::with_repo_path(linked);
+        assert!(!main.rebase_in_progress().unwrap());
+        assert!(secondary.rebase_in_progress().unwrap());
     }
 
     #[test]
@@ -5998,7 +6046,7 @@ Binary files /dev/null and b/script.bin differ"#;
 
         let service = GitService::with_repo_path(repo.to_path_buf());
         assert!(
-            !service.rebase_in_progress(),
+            !service.rebase_in_progress().unwrap(),
             "rebase していないリポジトリで true になってはいけない"
         );
     }
@@ -6020,7 +6068,7 @@ Binary files /dev/null and b/script.bin differ"#;
 
         // ユーザーの rebase が生き残っていること（abort されていないこと）が本題
         assert!(
-            service.rebase_in_progress(),
+            service.rebase_in_progress().unwrap(),
             "git-sc がユーザーの進行中 rebase を破棄してはいけない"
         );
 
@@ -6031,7 +6079,7 @@ Binary files /dev/null and b/script.bin differ"#;
             "reword_commit_by_hash でも RebaseInProgress で止まるべき。実際: {by_hash:?}"
         );
         assert!(
-            service.rebase_in_progress(),
+            service.rebase_in_progress().unwrap(),
             "ハッシュ指定経路でもユーザーの rebase を破棄してはいけない"
         );
     }
@@ -6049,7 +6097,7 @@ Binary files /dev/null and b/script.bin differ"#;
             "amend 経路でも RebaseInProgress で止まるべき。実際: {result:?}"
         );
         assert!(
-            service.rebase_in_progress(),
+            service.rebase_in_progress().unwrap(),
             "amend 経路でもユーザーの rebase を破棄してはいけない"
         );
     }
