@@ -497,35 +497,20 @@ impl App {
         }
     }
 
-    /// PrefixModeからデバッグ用のパラメータを抽出
-    fn get_debug_params_for_prefix_mode<'a>(
+    /// デバッグ表示と実際の生成で同じ書式指定と履歴を使う。
+    fn generation_params_for_prefix_mode<'a>(
         prefix_mode: &'a PrefixMode,
         recent_commits: &'a [String],
         is_squash: bool,
     ) -> (Option<&'a str>, &'a [String]) {
-        let prefix_type = match prefix_mode {
-            PrefixMode::Script(_) => Some("plain"),
-            PrefixMode::Rule(pt) => Some(pt.as_str()),
-            PrefixMode::Config(pt) => Some(pt.as_str()),
-            PrefixMode::Auto => {
-                if is_squash {
-                    Some("conventional")
-                } else {
-                    None
-                }
-            }
-        };
-        let commits = match prefix_mode {
-            PrefixMode::Script(_) => &[][..],
-            _ => {
-                if is_squash {
-                    &[][..]
-                } else {
-                    recent_commits
-                }
-            }
-        };
-        (prefix_type, commits)
+        // squash では履歴を渡さない。自動判定は履歴が空なら Conventional Commits を
+        // 例示するが、明示指定と違って種別のない件名も許容する。
+        let commits = if is_squash { &[][..] } else { recent_commits };
+        match prefix_mode {
+            PrefixMode::Script(_) => (Some("plain"), &[]),
+            PrefixMode::Rule(pt) | PrefixMode::Config(pt) => (Some(pt), commits),
+            PrefixMode::Auto => (None, commits),
+        }
     }
 
     /// デバッグモード時にプロンプトを表示
@@ -620,10 +605,9 @@ impl App {
     ) -> Result<(String, &'static str), AppError> {
         let quiet = silent || cli.quiet;
 
-        // デバッグモード: プロンプトを表示
+        let (prefix_type, commits) =
+            Self::generation_params_for_prefix_mode(&prefix_mode, recent_commits, is_squash);
         if cli.debug {
-            let (prefix_type, commits) =
-                Self::get_debug_params_for_prefix_mode(&prefix_mode, recent_commits, is_squash);
             self.print_debug_prompt(
                 diff,
                 commits,
@@ -633,55 +617,14 @@ impl App {
                 silent,
             );
         }
-
-        // PrefixModeに基づいてメッセージを生成
-        let (mut message, provider_name) = match &prefix_mode {
-            PrefixMode::Script(_) => {
-                // スクリプトモード: プレフィックスなしで生成（後でスクリプトのプレフィックスを適用）
-                self.ai.generate_commit_message(
-                    diff,
-                    &[],
-                    Some("plain"),
-                    cli.with_body,
-                    quiet,
-                    agent_context,
-                )?
-            }
-            PrefixMode::Rule(prefix_type) | PrefixMode::Config(prefix_type) => {
-                // ルール/設定モード: 指定されたprefix_typeで生成
-                self.ai.generate_commit_message(
-                    diff,
-                    recent_commits,
-                    Some(prefix_type),
-                    cli.with_body,
-                    quiet,
-                    agent_context,
-                )?
-            }
-            PrefixMode::Auto => {
-                if is_squash {
-                    // squashモード: Conventional Commits形式で生成
-                    self.ai.generate_commit_message(
-                        diff,
-                        &[],
-                        Some("conventional"),
-                        cli.with_body,
-                        quiet,
-                        agent_context,
-                    )?
-                } else {
-                    // 通常モード: 過去コミットから推論
-                    self.ai.generate_commit_message(
-                        diff,
-                        recent_commits,
-                        None,
-                        cli.with_body,
-                        quiet,
-                        agent_context,
-                    )?
-                }
-            }
-        };
+        let (mut message, provider_name) = self.ai.generate_commit_message(
+            diff,
+            commits,
+            prefix_type,
+            cli.with_body,
+            quiet,
+            agent_context,
+        )?;
 
         // スクリプトモードの場合はメッセージを加工
         if let PrefixMode::Script(result) = prefix_mode {
@@ -1698,7 +1641,7 @@ mod tests {
     }
 
     // ============================================================
-    // get_debug_params_for_prefix_mode のテスト
+    // generation_params_for_prefix_mode のテスト
     // ============================================================
 
     #[test]
@@ -1706,7 +1649,7 @@ mod tests {
         let prefix_mode = PrefixMode::Script(ScriptResult::Prefix("PREFIX ".to_string()));
         let recent_commits = vec!["feat: test".to_string()];
         let (prefix_type, commits) =
-            App::get_debug_params_for_prefix_mode(&prefix_mode, &recent_commits, false);
+            App::generation_params_for_prefix_mode(&prefix_mode, &recent_commits, false);
         assert_eq!(prefix_type, Some("plain"));
         assert!(commits.is_empty());
     }
@@ -1716,7 +1659,7 @@ mod tests {
         let prefix_mode = PrefixMode::Rule("bracket".to_string());
         let recent_commits = vec!["feat: test".to_string()];
         let (prefix_type, commits) =
-            App::get_debug_params_for_prefix_mode(&prefix_mode, &recent_commits, false);
+            App::generation_params_for_prefix_mode(&prefix_mode, &recent_commits, false);
         assert_eq!(prefix_type, Some("bracket"));
         assert_eq!(commits.len(), 1);
     }
@@ -1726,7 +1669,7 @@ mod tests {
         let prefix_mode = PrefixMode::Config("emoji".to_string());
         let recent_commits = vec!["feat: test".to_string()];
         let (prefix_type, commits) =
-            App::get_debug_params_for_prefix_mode(&prefix_mode, &recent_commits, false);
+            App::generation_params_for_prefix_mode(&prefix_mode, &recent_commits, false);
         assert_eq!(prefix_type, Some("emoji"));
         assert_eq!(commits.len(), 1);
     }
@@ -1736,7 +1679,7 @@ mod tests {
         let prefix_mode = PrefixMode::Auto;
         let recent_commits = vec!["feat: test".to_string()];
         let (prefix_type, commits) =
-            App::get_debug_params_for_prefix_mode(&prefix_mode, &recent_commits, false);
+            App::generation_params_for_prefix_mode(&prefix_mode, &recent_commits, false);
         assert_eq!(prefix_type, None);
         assert_eq!(commits.len(), 1);
     }
@@ -1746,9 +1689,11 @@ mod tests {
         let prefix_mode = PrefixMode::Auto;
         let recent_commits = vec!["feat: test".to_string()];
         let (prefix_type, commits) =
-            App::get_debug_params_for_prefix_mode(&prefix_mode, &recent_commits, true);
-        assert_eq!(prefix_type, Some("conventional"));
+            App::generation_params_for_prefix_mode(&prefix_mode, &recent_commits, true);
+        assert_eq!(prefix_type, None);
         assert!(commits.is_empty());
+        let prompt = AiService::build_prompt("diff", commits, "Japanese", prefix_type, false, None);
+        assert!(prompt.contains("Use Conventional Commits format"));
     }
 
     #[test]
@@ -1756,7 +1701,7 @@ mod tests {
         let prefix_mode = PrefixMode::Script(ScriptResult::Failed);
         let recent_commits = vec!["fix: bug".to_string(), "feat: add".to_string()];
         let (prefix_type, commits) =
-            App::get_debug_params_for_prefix_mode(&prefix_mode, &recent_commits, false);
+            App::generation_params_for_prefix_mode(&prefix_mode, &recent_commits, false);
         assert_eq!(prefix_type, Some("plain"));
         assert!(commits.is_empty());
     }
@@ -1766,7 +1711,7 @@ mod tests {
         let prefix_mode = PrefixMode::Script(ScriptResult::Empty);
         let recent_commits = vec![];
         let (prefix_type, commits) =
-            App::get_debug_params_for_prefix_mode(&prefix_mode, &recent_commits, false);
+            App::generation_params_for_prefix_mode(&prefix_mode, &recent_commits, false);
         assert_eq!(prefix_type, Some("plain"));
         assert!(commits.is_empty());
     }
@@ -2032,7 +1977,7 @@ mod tests {
     }
 
     // ============================================================
-    // get_debug_params_for_prefix_mode: 空のrecent_commits
+    // generation_params_for_prefix_mode: 空のrecent_commits
     // ============================================================
 
     #[test]
@@ -2041,7 +1986,7 @@ mod tests {
         let prefix_mode = PrefixMode::Rule("conventional".to_string());
         let recent_commits: Vec<String> = vec![];
         let (prefix_type, commits) =
-            App::get_debug_params_for_prefix_mode(&prefix_mode, &recent_commits, false);
+            App::generation_params_for_prefix_mode(&prefix_mode, &recent_commits, false);
         assert_eq!(prefix_type, Some("conventional"));
         assert!(commits.is_empty());
     }
@@ -2052,7 +1997,7 @@ mod tests {
         let prefix_mode = PrefixMode::Config("bracket".to_string());
         let recent_commits = vec!["feat: test".to_string()];
         let (prefix_type, commits) =
-            App::get_debug_params_for_prefix_mode(&prefix_mode, &recent_commits, true);
+            App::generation_params_for_prefix_mode(&prefix_mode, &recent_commits, true);
         assert_eq!(prefix_type, Some("bracket"));
         assert!(commits.is_empty());
     }
