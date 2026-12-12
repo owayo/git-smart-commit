@@ -376,6 +376,12 @@ mod tests {
 
     #[rstest::rstest]
     #[case(ApiProvider::OpenAi, json!({"status":"incomplete","output":[]}))]
+    #[case(ApiProvider::OpenAi, json!({"status":"completed","output":[
+        {"type":"message","role":"assistant","content":[
+            {"type":"output_text","text":"partial text"},
+            {"type":"refusal","refusal":"declined"}
+        ]}
+    ]}))]
     #[case(ApiProvider::Claude, json!({"type":"message","stop_reason":"max_tokens","content":[{"type":"text","text":"A truncated message"}]}))]
     #[case(ApiProvider::Claude, json!({"type":"message","stop_reason":"refusal","content":[{"type":"text","text":"I cannot help."}]}))]
     fn incomplete_or_refused_responses_are_rejected(
@@ -385,6 +391,19 @@ mod tests {
         assert!(matches!(
             provider.response_text(&body),
             Err(AppError::AiProviderInputError(_))
+        ));
+    }
+
+    #[test]
+    fn completed_response_with_only_commentary_has_no_commit_message() {
+        let body = json!({"status":"completed","output":[
+            {"type":"message","role":"assistant","phase":"commentary","content":[
+                {"type":"output_text","text":"Preparing a message"}
+            ]}
+        ]});
+        assert!(matches!(
+            ApiProvider::OpenAi.response_text(&body),
+            Err(AppError::AiProviderEmptyResponse(_))
         ));
     }
 
