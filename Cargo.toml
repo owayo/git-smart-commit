@@ -12,26 +12,26 @@ repository = "https://github.com/owayo/git-smart-commit"
 apple-ai = ["fm-rs"]
 
 [dependencies]
-clap = { version = "4.6.8", features = ["derive"] }
+clap = { version = "4.6.10", features = ["derive"] }
 thiserror = "2.0.21"
 regex = "1.13.2"
 colored = "3.1.1"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
-toml = "1.2.1"
+toml = "1.2.3"
 dirs = "7.0.0"
 dotenvy = "0.15.7"
-ignore = "0.4.34"
+ignore = "0.4.35"
 shellexpand = "3.1.2"
 chrono = { version = "0.4.45", default-features = false, features = ["clock", "std"] }
-# Keep the ring-based TLS defaults across the release build targets.
+# 全配布ターゲットで ring を使う TLS 構成を維持する。
 ureq = { version = "~3.5.2", default-features = false, features = ["rustls"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 fm-rs = { version = "=0.3.0", optional = true }
 
 [dev-dependencies]
-rstest = "0.28.0"
+rstest = "0.29.0"
 pretty_assertions = "1.4.1"
 tempfile = "3.27.0"
 assert_cmd = "2.2.2"
