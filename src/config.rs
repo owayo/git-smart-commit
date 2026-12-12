@@ -45,7 +45,7 @@ fn default_antigravity_model() -> String {
 }
 
 fn default_codex_model() -> String {
-    "gpt-6-luna".to_string()
+    "gpt-5.6-luna".to_string()
 }
 
 fn default_claude_model() -> String {
@@ -53,11 +53,11 @@ fn default_claude_model() -> String {
 }
 
 fn default_opencode_model() -> String {
-    "opencode/deepseek-v4.1-flash-free".to_string()
+    "opencode/big-pickle".to_string()
 }
 
 fn default_grok_model() -> String {
-    "grok-4.5".to_string()
+    String::new()
 }
 
 pub(crate) const OPENAI_API_MODEL: &str = "gpt-6-luna";
@@ -1118,8 +1118,7 @@ claude_api_effort = ""
 # Antigravity CLI (`agy`) は `--model` に対応。`agy models` の表示名をそのまま指定する
 # (空文字列なら agy 既定モデルに委ねる)。旧 `gemini = "..."` キーは後方互換で
 # antigravity に昇格して扱われる。
-# Grok CLI は `-m` に対応。`grok models` の ID をそのまま指定する
-# (空文字列なら grok 既定モデルに委ねる)。
+# Grok CLI は既定でモデルを選ぶ。特定のモデルを使う場合だけ ID を指定する。
 [models]
 antigravity = "{antigravity_model}"
 codex = "{codex_model}"
@@ -1389,14 +1388,14 @@ codex_reasoning_effort = "high"
         assert_eq!(models.antigravity, default_antigravity_model());
         assert_eq!(models.codex, default_codex_model());
         assert_eq!(models.claude, "haiku");
-        assert_eq!(models.opencode, "opencode/deepseek-v4.1-flash-free");
-        assert_eq!(models.grok, "grok-4.5");
+        assert_eq!(models.opencode, "opencode/big-pickle");
+        assert!(models.grok.is_empty());
     }
 
     #[test]
     fn test_default_codex_model_uses_current_default() {
-        assert_eq!(default_codex_model(), "gpt-6-luna");
-        assert_eq!(Config::default().models.codex, "gpt-6-luna");
+        assert_eq!(default_codex_model(), "gpt-5.6-luna");
+        assert_eq!(Config::default().models.codex, "gpt-5.6-luna");
     }
 
     #[test]
@@ -2962,7 +2961,9 @@ max_total_mb = 1
         assert_eq!(config.models.antigravity, default_antigravity_model());
         assert_eq!(config.models.codex, default_codex_model());
         assert!(content.contains(r#"antigravity = "gemini-4-hydrogen-low""#));
-        assert!(content.contains(r#"codex = "gpt-6-luna""#));
+        assert!(content.contains(r#"codex = "gpt-5.6-luna""#));
+        assert!(content.contains(r#"grok = """#));
+        assert!(config.models.grok.is_empty());
         assert_eq!(config.models.claude, default_claude_model());
         assert_eq!(config.models.opencode, default_opencode_model());
         assert_eq!(config.models.openai_api, OPENAI_API_MODEL);
@@ -3097,17 +3098,30 @@ ANTHROPIC_BASE_URL=https://api.anthropic.com/
 
     #[test]
     fn test_readme_examples_use_all_bundled_models() {
-        let models = ModelsConfig::default();
-        for (provider, model) in [
-            ("antigravity", models.antigravity),
-            ("codex", models.codex),
-            ("claude", models.claude),
-            ("opencode", models.opencode),
-            ("grok", models.grok),
-        ] {
-            let expected = format!(r#"{provider} = "{model}""#);
-            for (name, text) in CONFIG_EXAMPLE_DOCS {
-                assert!(text.contains(&expected), "{name} に {expected} が無い");
+        let defaults = ModelsConfig::default();
+        for (name, text) in CONFIG_EXAMPLE_DOCS {
+            // 既定値を補う前に読み、別のテーブルに紛れ込んだ設定も検出する。
+            let example = text
+                .split_once("```toml")
+                .unwrap()
+                .1
+                .split_once("```")
+                .unwrap()
+                .0;
+            let config: PartialConfig = toml::from_str(example).unwrap();
+            let models = config.models;
+            for (actual, expected) in [
+                (models.antigravity, &defaults.antigravity),
+                (models.codex, &defaults.codex),
+                (models.claude, &defaults.claude),
+                (models.opencode, &defaults.opencode),
+                (models.grok, &defaults.grok),
+            ] {
+                assert_eq!(actual.as_ref(), Some(expected), "{name}");
+            }
+            if name.starts_with("docs/") {
+                assert_eq!(config.provider_cooldown_minutes, Some(60), "{name}");
+                assert_eq!(config.provider_timeout_seconds, Some(60), "{name}");
             }
         }
     }

@@ -53,6 +53,12 @@ auto_push = true
 # Values: "low" (default), "medium", "high", "xhigh", or "" to omit and use codex default
 codex_reasoning_effort = "low"
 
+# Provider cooldown (minutes)
+provider_cooldown_minutes = 60
+
+# Provider timeout (seconds) per call
+provider_timeout_seconds = 60
+
 # Model configuration
 # Use a display name or slug from `agy models`. An empty string omits --model.
 # The legacy gemini key is also accepted.
@@ -60,16 +66,10 @@ codex_reasoning_effort = "low"
 # An empty string omits `-m` and lets grok pick its own default.
 [models]
 antigravity = "gemini-4-hydrogen-low"
-codex = "gpt-6-luna"
+codex = "gpt-5.6-luna"
 claude = "haiku"
-opencode = "opencode/deepseek-v4.1-flash-free"
-grok = "grok-4.5"
-
-# Provider cooldown (minutes)
-provider_cooldown_minutes = 60
-
-# Provider timeout (seconds) per call
-provider_timeout_seconds = 60
+opencode = "opencode/big-pickle"
+grok = ""
 ```
 
 ## Configuration Options
@@ -154,8 +154,8 @@ Each entry in `providers` can be either a plain string (provider name only) **or
 ```toml
 providers = [
   # Same provider, different accounts (switch via env: CODEX_HOME / CLAUDE_CONFIG_DIR).
-  { provider = "codex", model = "gpt-6-luna", env = { CODEX_HOME = "~/.codex" } },       # account 1
-  { provider = "codex", model = "gpt-6-luna", env = { CODEX_HOME = "~/.codex-work" } },  # account 2
+  { provider = "codex", model = "gpt-5.6-luna", env = { CODEX_HOME = "~/.codex" } },       # account 1
+  { provider = "codex", model = "gpt-5.6-luna", env = { CODEX_HOME = "~/.codex-work" } },  # account 2
   # Same provider, different model families (separate quotas).
   { provider = "antigravity", model = "gemini-4-hydrogen-low" },
   { provider = "antigravity", model = "<another ID from agy models>" },
@@ -190,6 +190,8 @@ Concurrent runs preserve each other’s cooldown records in the shared state fil
 | `emoji` | `✨ add new feature` | Emoji prefix |
 | `plain` | `Add new feature` | No prefix |
 | `none` | `Add new feature` | No prefix (same as `plain`) |
+
+When you select `conventional`, git-sc checks for an English type followed by a colon and a space. A scope and a breaking-change marker (`!`) are optional. If the type is missing or translated, git-sc retries once with the same model, then moves to the next step. Automatic style detection does not require a type.
 
 ## Prefix Rules
 

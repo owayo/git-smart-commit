@@ -10,11 +10,15 @@ Codex で選択したモデルが Daybreak では利用できないと表示さ�
 providers = [{ provider = "codex", command = ["codex", "--disable", "cli_daybreak"] }]
 ```
 
+この設定を使うときは `git-sc -n` で試してください。`-p codex` は設定したステップを置き換えるため、ステップの `command` が適用されません。
+
 ## Claude Code
 
 git-sc は生成を 1 ターンに制限し、Claude が成功を返した JSON からメッセージを読み取ります。通常は `disableAllHooks` を指定した一時設定ファイルを子プロセスに渡し、利用者の Stop フックによる追加応答を防ぎます。`command` を指定した場合は、ラッパーの `--settings` を引き継ぐために `--safe-mode` を使います。このモードでは利用者のプラグインやプロジェクトの指示も読み込みません。管理者が定めたフックは引き続き適用されます。ラッパーは引数を Claude に渡し、Claude の JSON を標準出力に返してください。
 
 ## OpenCode
+
+既定モデルは `opencode/big-pickle` です。無料期間中は送信した差分がモデルの改善に使われる場合があります。[提供元のデータ取り扱い方針](https://opencode.ai/docs/console/models/#privacy)を確認してください。
 
 メッセージを受け取る前に OpenCode が `Transport: ECONNREFUSED` を返した場合、git-sc は `--standalone` を付けて専用の OpenCode サーバーで 1 回再試行します。`command` に `--server`、`--attach`、`--standalone` のいずれかを指定した場合は、その接続方法を使います。
 
@@ -32,7 +36,7 @@ Grok プロバイダーは Grok Build TUI（`grok`、xAI）を使います。こ
 | `--verbatim` | CLI 側でプロンプトを書き換えさせない |
 | `--prompt-file <一時ファイル>` | 大きな diff で `ARG_MAX` や cmd.exe のメタ文字問題を避ける |
 
-- **モデル**: 既定値は `grok-4.5` です。`[models].grok` またはステップの `model` で上書きできます。利用可能な ID は `grok models` で確認できます。
+- **モデル**: 既定の `grok = ""` では `-m` を付けず、Grok CLI がモデルを選びます。`[models].grok` またはステップの `model` に ID を指定すると、その値を `-m` に渡します。
 - **入手**: `grok` を `PATH` から実行できるようにしてください。見つからない場合、このステップはスキップされて次のプロバイダーへ進みます。
 
 ## Apple Intelligence

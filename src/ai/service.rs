@@ -937,10 +937,8 @@ impl AiService {
                 );
             }
 
-            // 打ち切り応答(件名が助詞・前置詞の直後で終わる)は同じステップでも確率的に
-            // 起きるため、次のステップへ落とす前にこの回数だけ引き直す。
-            const TRUNCATION_RETRIES: u32 = 1;
-            let mut retries_left = TRUNCATION_RETRIES;
+            // 同じモデルでの件名の再生成は、欠陥の種類が変わっても一度だけ。
+            let mut can_retry_subject = true;
 
             for retry in 0.. {
                 // Apple Intelligence: fm-rs feature 有効時はネイティブ呼び出し
@@ -987,13 +985,7 @@ impl AiService {
                             last_error = Some(error);
                             break;
                         }
-                        // 壊れた件名はコミットに使わない。AI CLI 自体は成功(exit 0)を
-                        // 返すため、ここで弾かないと「... mise 設定を」のような未完成の
-                        // メッセージや、複数のメッセージを 1 行に詰め込んだものが確定してしまう。
-                        // どちらも確率的に起きるので、まず同じステップを引き直す。
-                        // `<commit>` の代わりに `<test>…</test>` のようなタグで返された
-                        // 場合、そのタグ名はモデルが書こうとしたコミット種別と読める。
-                        // 期待形式が Conventional Commits のときだけ prefix へ戻す。
+                        // <test>…</test> などのタグから種別を復元してから、件名を検証する。
                         let message = match envelope_tag.as_deref() {
                             Some(tag) if expects_conventional => {
                                 Self::restore_conventional_prefix(&message, tag).unwrap_or(message)
@@ -1001,39 +993,26 @@ impl AiService {
                             _ => message,
                         };
 
-                        let subject = message.lines().next().unwrap_or("").to_string();
-                        if let Some(defect) = Self::subject_defect(&subject) {
-                            if retries_left > 0 {
-                                retries_left -= 1;
-                                self.update_dev_log_attempt(
-                                    Some(message),
-                                    vec![defect.to_string()],
-                                    "retry",
-                                );
-                                if !silent {
-                                    eprintln!(
-                                        "  {} {} returned a {} message ({}); retrying",
-                                        "⚠".yellow(),
-                                        Self::step_label(&provider, step, model),
-                                        defect,
-                                        subject.dimmed()
-                                    );
-                                }
-                                continue;
-                            }
-                            self.update_dev_log_attempt(
-                                Some(message),
-                                vec![defect.to_string()],
-                                "fallback",
-                            );
+                        let subject = message.lines().next().unwrap_or_default();
+                        if let Some(defect) = Self::subject_defect(subject, prefix_type) {
                             if !silent {
                                 eprintln!(
-                                    "  {} {} kept returning a {} message ({})",
+                                    "  {} {} returned a {} message ({}){}",
                                     "⚠".yellow(),
                                     Self::step_label(&provider, step, model),
                                     defect,
-                                    subject.dimmed()
+                                    subject.dimmed(),
+                                    if can_retry_subject { "; retrying" } else { "" }
                                 );
+                            }
+                            if can_retry_subject {
+                                can_retry_subject = false;
+                                self.update_dev_log_attempt(
+                                    Some(message),
+                                    vec![defect.into()],
+                                    "retry",
+                                );
+                                continue;
                             }
                             last_error = Some(AppError::AiProviderError(format!(
                                 "{} returned a {} message: {}",
@@ -1041,6 +1020,11 @@ impl AiService {
                                 defect,
                                 subject
                             )));
+                            self.update_dev_log_attempt(
+                                Some(message),
+                                vec![defect.into()],
+                                "fallback",
+                            );
                             break;
                         }
                         self.update_dev_log_attempt(Some(message.clone()), Vec::new(), "accepted");
@@ -1058,7 +1042,7 @@ impl AiService {
                         if matches!(e, AppError::AiModelUnavailable(_)) && !model.is_empty() {
                             // 設定モデル → 同梱モデル → CLI 既定。同じ引数では再試行しない。
                             model = if model == bundled { "" } else { bundled };
-                            retries_left = TRUNCATION_RETRIES;
+                            can_retry_subject = true;
                             self.update_dev_log_attempt(
                                 None,
                                 vec!["model_unavailable".into()],
@@ -2174,10 +2158,27 @@ mod tests {
     #[case("ci: CI設定追加 docs: README更新</test>", Some("multi-message"))]
     fn test_subject_defect(#[case] subject: &str, #[case] expected: Option<&str>) {
         assert_eq!(
-            AiService::subject_defect(subject),
+            AiService::subject_defect(subject, None),
             expected,
             "subject: {subject:?}"
         );
+    }
+
+    #[rstest]
+    #[case("test: 入力を検証", None)]
+    #[case("fix(settings page)!: 入力を検証", None)]
+    #[case("テスト: 入力を検証", Some("missing-prefix"))]
+    #[case("入力を検証", Some("missing-prefix"))]
+    #[case("fix(): 入力を検証", Some("missing-prefix"))]
+    #[case("fix:入力を検証", Some("missing-prefix"))]
+    fn test_explicit_conventional_subject(#[case] subject: &str, #[case] expected: Option<&str>) {
+        assert_eq!(
+            AiService::subject_defect(subject, Some("conventional")),
+            expected
+        );
+        for mode in [None, Some("plain"), Some("emoji")] {
+            assert_eq!(AiService::subject_defect(subject, mode), None);
+        }
     }
 
     #[rstest]
@@ -2858,7 +2859,7 @@ mod tests {
             Some(temp_path),
         );
         assert!(cmd.contains("opencode run"));
-        assert!(cmd.contains("-m 'opencode/deepseek-v4.1-flash-free'"));
+        assert!(cmd.contains(&format!("-m '{}'", service.models.opencode)));
         assert!(cmd.contains("-f '/tmp/git-sc-prompt-12345.txt'"));
     }
 
@@ -2913,7 +2914,7 @@ mod tests {
         assert!(cmd.contains("--max-turns 1"));
         assert!(cmd.contains("--verbatim"));
         assert!(cmd.contains("--prompt-file '/tmp/git-sc-prompt-grok.txt'"));
-        assert!(cmd.contains("-m 'grok-4.5'"));
+        assert!(!cmd.contains(" -m "));
     }
 
     #[test]
@@ -3059,12 +3060,13 @@ mod tests {
             .build_provider_command(
                 &AiProvider::Grok,
                 &ProviderStep::from_provider("grok"),
-                "",
+                &service.models.grok,
                 "test",
                 Some(&prompt_file),
                 None,
             )
             .unwrap();
+        assert!(!cmd.get_args().any(|arg| arg == "-m"));
         let debug = format!("{:?}", cmd);
 
         assert!(!uses_stdin, "grok は stdin を使わない (--prompt-file 経由)");

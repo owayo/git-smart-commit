@@ -24,7 +24,7 @@ pub(super) struct CleanedResponse {
 
 /// Conventional Commits プレフィックスの詳細説明
 pub(super) const CONVENTIONAL_COMMITS_GUIDE: &str = "\
-Use Conventional Commits format. Choose the prefix that best matches the change:\n\
+Use Conventional Commits format. Start with exactly one of the English types below, followed by a colon and a space. Never translate the type. Translate only the description and body.\n\
 - feat: new feature or functionality added\n\
 - fix: bug fix\n\
 - docs: documentation only changes (README, comments, JSDoc)\n\
@@ -476,20 +476,27 @@ Instructions:
             return false;
         };
         let head = head.strip_suffix('!').unwrap_or(head);
-        let base = match (head.find('('), head.ends_with(')')) {
-            (Some(paren), true) => &head[..paren],
-            _ => head,
+        let base = match head.split_once('(') {
+            Some((base, scope))
+                if scope
+                    .strip_suffix(')')
+                    .is_some_and(|s| !s.trim().is_empty()) =>
+            {
+                base
+            }
+            Some(_) => return false,
+            None => head,
         };
         CONVENTIONAL_TYPES.contains(&base.to_ascii_lowercase().as_str())
     }
 
     /// 件名が既に Conventional Commits の type プレフィックスを持つかを判定する
     pub(super) fn has_conventional_prefix(message: &str) -> bool {
-        message
-            .lines()
-            .next()
-            .and_then(|subject| subject.split_whitespace().next())
-            .is_some_and(Self::is_conventional_type_token)
+        // スコープに空白を含む `fix(settings page)!: …` も種別として扱う。
+        let subject = message.lines().next().unwrap_or_default();
+        subject
+            .find(": ")
+            .is_some_and(|colon| Self::is_conventional_type_token(&subject[..=colon]))
     }
 
     /// 生成結果に Conventional Commits 形式を期待しているかを判定する
@@ -654,14 +661,17 @@ Instructions:
     /// ような未完成の件名や、複数のメッセージを 1 行に詰め込んだもの、剥がせなかった
     /// タグ(開始と終了で名前が違う・属性付き・片側だけ)が残った件名が確定してしまう。
     /// 返す種別は生成ログの `findings` と警告文にそのまま使う。複数の欠陥を同時に
-    /// 持つ件名では、打ち切り → 複数メッセージ → タグの残骸の順で最初の 1 つを返す。
-    pub(super) fn subject_defect(subject: &str) -> Option<&'static str> {
+    /// 持つ件名では、打ち切り → 複数メッセージ → タグの残骸 → 種別欠落の順で判定する。
+    pub(super) fn subject_defect(subject: &str, prefix_type: Option<&str>) -> Option<&'static str> {
         if Self::is_truncated_subject(subject) {
             Some("truncated")
         } else if Self::is_concatenated_subject(subject) {
             Some("multi-message")
         } else if Self::has_leftover_markup(subject) {
             Some("markup")
+        } else if prefix_type == Some("conventional") && !Self::has_conventional_prefix(subject) {
+            // 自動判定の履歴には複数の書式が混在し得る。形式を指定したときだけ必須にする。
+            Some("missing-prefix")
         } else {
             None
         }

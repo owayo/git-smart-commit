@@ -10,11 +10,15 @@ If Codex reports that Daybreak is unavailable for the selected model, configure 
 providers = [{ provider = "codex", command = ["codex", "--disable", "cli_daybreak"] }]
 ```
 
+Test this configuration with `git-sc -n`. The `-p codex` override replaces the configured step and skips its `command`.
+
 ## Claude Code
 
 git-sc requests a single turn and reads the message from Claude's successful JSON result. The default launcher passes a temporary settings file with `disableAllHooks` so a user Stop hook cannot start another turn. When you set a custom `command`, git-sc passes `--safe-mode` to preserve any `--settings` supplied by your wrapper. This mode also skips user customizations such as plugins and project instructions. Managed hooks still apply. Wrappers must forward the arguments and return Claude's JSON on stdout.
 
 ## OpenCode
+
+The default model is `opencode/big-pickle`. During its free period, submitted diffs may be used for model improvement. See [OpenCode’s data policy](https://opencode.ai/docs/console/models/#privacy).
 
 If OpenCode reports `Transport: ECONNREFUSED` before returning a message, git-sc retries once with `--standalone` to start a private OpenCode server. If `command` already specifies `--server`, `--attach`, or `--standalone`, git-sc uses the selected connection mode for the entire call.
 
@@ -32,7 +36,7 @@ The Grok provider drives the Grok Build TUI (`grok`, xAI). That CLI is a full co
 | `--verbatim` | Prevents the CLI from rewriting the prompt |
 | `--prompt-file <temp file>` | Avoids `ARG_MAX` limits and cmd.exe metacharacter issues for large diffs |
 
-- **Model**: The bundled default is `grok-4.5`. Override it in `[models].grok` or in the provider step. Run `grok models` for the available IDs.
+- **Model**: With the default `grok = ""`, git-sc omits `-m` and lets the Grok CLI choose. Set `[models].grok` or the step’s `model` to pass a specific ID with `-m`.
 - **Availability**: put `grok` on `PATH`. If it is unavailable, this step is skipped and the chain moves on to the next provider.
 
 ## Apple Intelligence

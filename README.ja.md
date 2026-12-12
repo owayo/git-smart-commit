@@ -198,13 +198,15 @@ auto_push = true                 # コミットに成功したら git push す�
 
 [models]
 antigravity = "gemini-4-hydrogen-low"
-codex = "gpt-6-luna"
+codex = "gpt-5.6-luna"
 claude = "haiku"
-opencode = "opencode/deepseek-v4.1-flash-free"                    # "" なら各 CLI の既定モデルに任せる
-grok = "grok-4.5"
+opencode = "opencode/big-pickle"
+grok = ""                       # Grok CLI にモデル選択を任せる
 ```
 
-- 既定値が変わっても、既存の設定ファイルは書き換えられません。Codex CLI を更新したら、`models.codex` が Codex で使えるモデルを指しているか確かめてください。削除されたモデルのままだと呼び出しが毎回失敗し、Codex はフォールバックチェーンから黙って外れます。
+- 既定の先頭プロバイダーは OpenCode です。無料期間中の Big Pickle では、送信した差分がモデルの改善に使われる場合があります。[データの取り扱い](https://opencode.ai/docs/console/models/#privacy)を確認し、必要に応じて `providers` や `models.opencode` を変更してください。
+- 既存の設定ファイルは書き換えません。CLI が指定モデルを利用できないと明示した場合は、同梱モデル、CLI の既定の順に、同じ指定を繰り返さず再試行します。
+- `prefix_type = "conventional"` では、`fix:` や `feat(scope):` などの種別を英語のまま残し、説明と本文を指定言語で生成します。
 - 設定が不正な場合は、ファイルのパスとエラーの位置を警告します。認証情報の転載を防ぐため、設定値やパーサーの診断本文は表示しません。グローバル設定が不正なら既定値を、プロジェクト設定が不正ならグローバル設定を使います。
 - プロジェクトの `.git-sc` には、git-sc が起動する実行ファイルを書けます（`providers[].command`、`prefix_scripts[].script`、`ai_usage.command`）。信頼できないリポジトリで git-sc を実行する前に、その内容を確認してください。
 - `.git-sc-ignore`（gitignore 形式、リポジトリのルートに置く）のパターンに一致するファイルは、本文を省き、パスだけを AI に送ります。変更されたファイルがすべて除外対象でもメッセージを生成できます。
