@@ -4,6 +4,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use ureq::http::HeaderValue;
 
+use super::prompt::CommitPrompt;
 use crate::config::ApiKeys;
 use crate::error::AppError;
 
@@ -59,7 +60,7 @@ impl ApiProvider {
         self,
         model: &str,
         effort: &str,
-        prompt: &str,
+        prompt: &CommitPrompt,
         timeout: Duration,
         keys: &ApiKeys,
     ) -> Result<String, AppError> {
@@ -93,7 +94,7 @@ impl ApiProvider {
         )
     }
 
-    fn payload(self, model: &str, effort: &str, prompt: &str) -> Value {
+    fn payload(self, model: &str, effort: &str, prompt: &CommitPrompt) -> Value {
         // 推論も出力の上限に含まれるため、深い推論を指定したときは余裕を持たせる。
         let max_output_tokens = match effort {
             "high" | "xhigh" | "max" => 16_384,
@@ -103,23 +104,37 @@ impl ApiProvider {
             Self::OpenAi => {
                 let mut body = json!({
                     "model": model,
-                    "input": prompt,
+                    "input": prompt.text(),
                     "store": false,
                     "max_output_tokens": max_output_tokens,
                 });
                 if !effort.is_empty() {
                     body["reasoning"] = json!({ "effort": effort });
                 }
+                if let Some(output) = prompt.output() {
+                    body["text"] = json!({ "format": {
+                        "type": "json_schema",
+                        "name": "conventional_commit",
+                        "strict": true,
+                        "schema": output.schema(),
+                    }});
+                }
                 body
             }
             Self::Claude => {
                 let mut body = json!({
                     "model": model,
-                    "messages": [{ "role": "user", "content": prompt }],
+                    "messages": [{ "role": "user", "content": prompt.text() }],
                     "max_tokens": max_output_tokens,
                 });
                 if !effort.is_empty() {
                     body["output_config"] = json!({ "effort": effort });
+                }
+                if let Some(output) = prompt.output() {
+                    body["output_config"]["format"] = json!({
+                        "type": "json_schema",
+                        "schema": output.schema(),
+                    });
                 }
                 body
             }
@@ -260,6 +275,10 @@ impl ApiProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ai::{
+        AiProvider,
+        prompt::{PromptCache, PromptInput},
+    };
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::TcpListener;
     use std::thread;
@@ -295,6 +314,7 @@ mod tests {
         #[case] auth_header: &str,
         #[case] reply: Value,
     ) {
+        let prompt = CommitPrompt::Tagged("変更差分".into());
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let endpoint = format!("http://{}{path}", listener.local_addr().unwrap());
         let (result, (headers, body)) = thread::scope(|scope| {
@@ -304,7 +324,7 @@ mod tests {
                 &agent,
                 &endpoint,
                 "mock-key",
-                &provider.payload("test-model", "high", "変更差分"),
+                &provider.payload("test-model", "high", &prompt),
             );
             (result, server.join().unwrap())
         });
@@ -316,11 +336,12 @@ mod tests {
         match provider {
             ApiProvider::OpenAi => {
                 assert_eq!(body["input"], "変更差分");
+                assert!(body.get("text").is_none());
                 assert_eq!(body["reasoning"]["effort"], "high");
                 assert_eq!(body["store"], false);
                 assert!(
                     provider
-                        .payload("test-model", "", "prompt")
+                        .payload("test-model", "", &prompt)
                         .get("reasoning")
                         .is_none()
                 );
@@ -333,14 +354,79 @@ mod tests {
                 );
                 assert_eq!(body["messages"][0]["content"], "変更差分");
                 assert_eq!(body["output_config"]["effort"], "high");
+                assert!(body["output_config"].get("format").is_none());
                 assert!(
                     provider
-                        .payload("test-model", "", "prompt")
+                        .payload("test-model", "", &prompt)
                         .get("output_config")
                         .is_none()
                 );
             }
         }
+    }
+
+    #[rstest::rstest]
+    #[case(ApiProvider::OpenAi)]
+    #[case(ApiProvider::Claude)]
+    fn structured_commit_round_trip(
+        #[case] provider: ApiProvider,
+        #[values("", "high")] effort: &str,
+    ) {
+        let input = PromptInput {
+            diff: "diff",
+            recent_commits: &[],
+            language: "Japanese",
+            prefix_type: Some("conventional"),
+            with_body: true,
+            agent_context: None,
+        };
+        let prompts = PromptCache::new(input);
+        let prompt = prompts.for_provider(AiProvider::Api(provider), None);
+        let output = prompt.output().unwrap();
+        let payload = provider.payload("test-model", effort, prompt);
+        let text = json!({
+            "type": "fix", "scope": "api", "breaking": false,
+            "description": "空の応答を処理", "body": ["空文字列を検出", "次の候補を試行"]
+        })
+        .to_string();
+        let reply = match provider {
+            ApiProvider::OpenAi => json!({"status":"completed","output":[
+                {"type":"message","role":"assistant","content":[{"type":"output_text","text":text}]}
+            ]}),
+            ApiProvider::Claude => json!({"type":"message","stop_reason":"end_turn","content":[
+                {"type":"text","text":text}
+            ]}),
+        };
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let endpoint = format!("http://{}/", listener.local_addr().unwrap());
+        let (raw, (_, body)) = thread::scope(|scope| {
+            let server = scope.spawn(|| mock_response(listener, "200 OK", "", &reply.to_string()));
+            let agent = ApiProvider::http_agent(Duration::from_secs(5), None);
+            let result = provider.send_request(&agent, &endpoint, "mock-key", &payload);
+            (result.unwrap(), server.join().unwrap())
+        });
+        let (format, sent_effort) = match provider {
+            ApiProvider::OpenAi => {
+                assert_eq!(body["input"], prompt.text());
+                assert_eq!(body["text"]["format"]["strict"], true);
+                assert_eq!(body["text"]["format"]["name"], "conventional_commit");
+                (&body["text"]["format"], &body["reasoning"]["effort"])
+            }
+            ApiProvider::Claude => {
+                assert_eq!(body["messages"][0]["content"], prompt.text());
+                (
+                    &body["output_config"]["format"],
+                    &body["output_config"]["effort"],
+                )
+            }
+        };
+        assert_eq!(sent_effort.as_str().unwrap_or_default(), effort);
+        assert_eq!(format["type"], "json_schema");
+        assert_eq!(format["schema"], output.schema());
+        assert_eq!(
+            output.parse(&raw).unwrap().message,
+            "fix(api): 空の応答を処理\n\n- 空文字列を検出\n- 次の候補を試行"
+        );
     }
 
     #[rstest::rstest]

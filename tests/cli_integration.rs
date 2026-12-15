@@ -188,14 +188,23 @@ fn api_provider_refuses_to_send_a_gateway_key_to_the_official_endpoint(
         );
 }
 
-#[test]
 #[cfg(unix)]
-fn api_chain_uses_the_next_provider_after_missing_and_invalid_keys() {
+#[rstest::rstest]
+#[case(r#"prefix_type = "conventional""#, 1)]
+#[case(r#"prefix_type = "plain""#, 0)]
+#[case("", 0)]
+fn api_chain_uses_the_next_provider_after_missing_and_invalid_keys(
+    #[case] prefix_config: &str,
+    #[case] json_prompts: usize,
+) {
     let dir = setup_git_repo_with_commit();
     let path = setup_fake_opencode_path(&dir);
     std::fs::write(
         dir.path().join(".git-sc"),
-        r#"providers = ["openai-api", "claude-api", "opencode"]"#,
+        format!(
+            r#"providers = ["openai-api", "claude-api", "opencode"]
+{prefix_config}"#
+        ),
     )
     .unwrap();
     git_sc!()
@@ -211,6 +220,11 @@ fn api_chain_uses_the_next_provider_after_missing_and_invalid_keys() {
         .stdout("feat: quiet integration test\n")
         .stderr(
             predicate::str::contains("POST https://api.anthropic.com/v1/messages")
+                .and(
+                    predicate::str::contains("Generate one Conventional Commit as JSON")
+                        .count(json_prompts),
+                )
+                .and(predicate::str::contains("wrapped in <commit></commit> tags").count(1))
                 .and(predicate::str::contains("fixture-key").not()),
         );
 }
@@ -909,43 +923,72 @@ fn read_provider_state(home: &std::path::Path) -> String {
 
 #[cfg(unix)]
 #[rstest::rstest]
-#[case("テスト: 境界値を追加")]
-#[case("境界値を追加")]
-fn test_conventional_prefix_retries_before_fallback(#[case] reply: &str) {
+#[case("テスト: 境界値を追加", false)]
+#[case("境界値を追加", false)]
+#[case("境界値を追加", true)]
+fn test_conventional_prefix_retries_before_fallback(#[case] reply: &str, #[case] corrected: bool) {
     let dir = setup_git_repo_with_commit();
-    let path = setup_fake_opencode_path(&dir);
     let config_dir = enable_dev_log_with_opencode(dir.path());
     std::fs::write(
         dir.path().join(".git-sc"),
         r#"prefix_type = "conventional"
-providers = [{ provider = "opencode", command = ["sh", "reply.sh"] }, "opencode"]"#,
+providers = [
+    { provider = "claude", command = ["sh", "reply.sh", "first"] },
+    { provider = "claude", command = ["sh", "reply.sh", "fallback"] },
+]"#,
     )
     .unwrap();
     std::fs::write(
         dir.path().join("reply.sh"),
-        "printf '<commit>%s</commit>\\n' \"$REPLY\"\n",
+        r#"if [ "$1" = fallback ]; then
+    cat >fallback.txt
+    reply="feat: fallback"
+elif [ -f first.txt ]; then
+    cat >retry.txt
+    reply="$RETRY_REPLY"
+else
+    cat >first.txt
+    reply="$REPLY"
+fi
+printf '{"type":"result","subtype":"success","is_error":false,"result":"<commit>%s</commit>"}\n' "$reply"
+"#,
     )
     .unwrap();
 
+    let valid = "test: 境界値を追加";
+    let expected = if corrected { valid } else { "feat: fallback" };
     git_sc!()
-        .args(["--generate-for", "HEAD"])
+        .args(["--generate-for", "HEAD", "--lang", "Japanese"])
         .env("REPLY", reply)
-        .env("PATH", path)
+        .env("RETRY_REPLY", if corrected { valid } else { reply })
         .env("HOME", dir.path())
         .env("XDG_CONFIG_HOME", dir.path())
         .current_dir(dir.path())
         .assert()
         .success()
-        .stdout("feat: quiet integration test\n");
+        .stdout(format!("{expected}\n"));
+
+    let read_prompt = |file| std::fs::read_to_string(dir.path().join(file)).unwrap();
+    let first = read_prompt("first.txt");
+    let retry = read_prompt("retry.txt");
+    let correction = retry.strip_prefix(&first).unwrap();
+    assert!(correction.contains("missing a valid English type"));
+    assert!(correction.contains("Japanese"));
+    assert!(!first.contains("previous subject"));
+    assert!(!correction.contains(reply));
+    if !corrected {
+        assert_eq!(read_prompt("fallback.txt"), first);
+    }
 
     let record = read_single_dev_log(&config_dir);
     let attempts = record["attempts"].as_array().unwrap();
-    assert_eq!(attempts.len(), 3);
-    for (attempt, decision) in attempts.iter().zip(["retry", "fallback"]) {
+    let rejected = if corrected { 1 } else { 2 };
+    assert_eq!(attempts.len(), rejected + 1);
+    for (attempt, decision) in attempts[..rejected].iter().zip(["retry", "fallback"]) {
         assert_eq!(attempt["decision"], decision);
         assert_eq!(attempt["findings"], serde_json::json!(["missing-prefix"]));
     }
-    assert_eq!(attempts[2]["decision"], "accepted");
+    assert_eq!(attempts[rejected]["decision"], "accepted");
 }
 
 #[rstest::rstest]

@@ -3,12 +3,119 @@
 //! プロンプトの形式契約(prefix 種別・body 構造・agent context)と、
 //! AI 応答のクリーンアップ(コードフェンス除去・件名/本文の空行保証)を担当する。
 
-use super::service::AiService;
+use std::cell::OnceCell;
+
+use super::service::{AiProvider, AiService};
+use super::structured::ConventionalOutput;
 
 /// Conventional Commits の標準 type
 pub(super) const CONVENTIONAL_TYPES: [&str; 11] = [
     "feat", "fix", "docs", "style", "refactor", "perf", "test", "build", "ci", "chore", "revert",
 ];
+
+const MISSING_PREFIX: &str = "missing-prefix";
+
+/// 生成中に変わらない入力。Apple の縮約時は差分だけを差し替える。
+#[derive(Clone, Copy)]
+pub(super) struct PromptInput<'a> {
+    pub(super) diff: &'a str,
+    pub(super) recent_commits: &'a [String],
+    pub(super) language: &'a str,
+    pub(super) prefix_type: Option<&'a str>,
+    pub(super) with_body: bool,
+    pub(super) agent_context: Option<&'a str>,
+}
+
+/// 送信する指示と、その応答を読むための形式を常に対で扱う。
+pub(super) enum CommitPrompt {
+    Tagged(String),
+    Structured {
+        text: String,
+        output: ConventionalOutput,
+    },
+}
+
+/// 1 回の生成中に使った形式だけを組み立てる。再試行の指示は通常の指示と分けて保持する。
+pub(super) struct PromptCache<'a> {
+    input: PromptInput<'a>,
+    tagged: OnceCell<CommitPrompt>,
+    corrected: OnceCell<CommitPrompt>,
+    structured: OnceCell<CommitPrompt>,
+}
+
+impl<'a> PromptCache<'a> {
+    pub(super) fn new(input: PromptInput<'a>) -> Self {
+        Self {
+            input,
+            tagged: OnceCell::new(),
+            corrected: OnceCell::new(),
+            structured: OnceCell::new(),
+        }
+    }
+
+    pub(super) fn for_provider(
+        &self,
+        provider: AiProvider,
+        retry_for: Option<&str>,
+    ) -> &CommitPrompt {
+        let input = self.input;
+        match (input.prefix_type, provider, retry_for) {
+            (Some("conventional"), AiProvider::Api(_), _) => self.structured.get_or_init(|| {
+                let output = ConventionalOutput {
+                    with_body: input.with_body,
+                };
+                CommitPrompt::Structured {
+                    text: output.prompt(input.diff, input.language, input.agent_context),
+                    output,
+                }
+            }),
+            (Some("conventional"), _, Some(MISSING_PREFIX)) => self
+                .corrected
+                .get_or_init(|| CommitPrompt::Tagged(input.tagged(retry_for))),
+            _ => self
+                .tagged
+                .get_or_init(|| CommitPrompt::Tagged(input.tagged(None))),
+        }
+    }
+}
+
+impl PromptInput<'_> {
+    pub(super) fn tagged(self, retry_for: Option<&str>) -> String {
+        let mut text = AiService::build_prompt(
+            self.diff,
+            self.recent_commits,
+            self.language,
+            self.prefix_type,
+            self.with_body,
+            self.agent_context,
+        );
+        // 前の応答は引用せず、検証で分かった不備だけを同じモデルに伝える。
+        if retry_for == Some(MISSING_PREFIX) {
+            text.push_str(&format!(
+                "\n\nThe previous subject was missing a valid English type. Regenerate the full message. \
+                 Put the type that best fits the changes immediately after <commit>, then an ASCII colon \
+                 and a space. Write the description and any body in {}.",
+                self.language
+            ));
+        }
+        text
+    }
+}
+
+impl CommitPrompt {
+    pub(super) fn text(&self) -> &str {
+        match self {
+            Self::Tagged(text) | Self::Structured { text, .. } => text,
+        }
+    }
+
+    pub(super) fn output(&self) -> Option<ConventionalOutput> {
+        match self {
+            Self::Tagged(_) => None,
+            Self::Structured { output, .. } => Some(*output),
+        }
+    }
+}
 
 /// `clean_message_detailed` の結果
 ///
@@ -22,9 +129,8 @@ pub(super) struct CleanedResponse {
     pub(super) envelope_tag: Option<String>,
 }
 
-/// Conventional Commits プレフィックスの詳細説明
-pub(super) const CONVENTIONAL_COMMITS_GUIDE: &str = "\
-Use Conventional Commits format. Start with exactly one of the English types below, followed by a colon and a space. Never translate the type. Translate only the description and body.\n\
+/// タグ形式と構造化出力で共有する種別の選択基準。
+pub(super) const CONVENTIONAL_TYPE_DESCRIPTIONS: &str = "\
 - feat: new feature or functionality added\n\
 - fix: bug fix\n\
 - docs: documentation only changes (README, comments, JSDoc)\n\
@@ -86,8 +192,15 @@ impl AiService {
         with_body: bool,
         agent_context: Option<&str>,
     ) -> String {
+        let conventional_guide = || {
+            format!(
+                "Use Conventional Commits format. Start with exactly one of the English types below, \
+                 followed by a colon and a space. Never translate the type. Translate only the description and body.\n\
+                 {CONVENTIONAL_TYPE_DESCRIPTIONS}"
+            )
+        };
         let format_section = match prefix_type {
-            Some("conventional") => CONVENTIONAL_COMMITS_GUIDE.to_string(),
+            Some("conventional") => conventional_guide(),
             Some("bracket") => {
                 "Use bracket prefix format (e.g., [Add], [Fix], [Update], [Remove], [Refactor]).".to_string()
             }
@@ -106,7 +219,7 @@ impl AiService {
             None => {
                 // 自動判定モード: 過去のコミットから推論
                 if recent_commits.is_empty() {
-                    format!("No recent commits found. {}", CONVENTIONAL_COMMITS_GUIDE)
+                    format!("No recent commits found. {}", conventional_guide())
                 } else {
                     format!(
                         "Recent commit messages in this repository:\n{}\n\nAnalyze the recent commit messages above and match their style/format.",
@@ -142,37 +255,33 @@ Rules:
 - Keep it concise (ideally under 72 characters)"#
         };
 
-        let agent_context_section = match agent_context {
-            Some(ctx) if !ctx.is_empty() => {
+        // 長い差分の末尾でも種別と説明の言語を区別する。完成例はモデルがそのまま写すので載せない。
+        let (language_rule, final_rule) = if prefix_type == Some("conventional") {
+            (
                 format!(
-                    concat!(
-                        "\n<agent-context>\n{}\n</agent-context>\n\n",
-                        "Use this context only to explain reasons and choose wording for changes ",
-                        "visible in <changes>. It is not evidence that a proposed change was implemented.\n",
-                    ),
-                    ctx
-                )
-            }
-            _ => String::new(),
-        };
-
-        // Apple 向けに diff を縮約して組み直す場合も、送る本文から改めて判定する。
-        let information_limit = if Self::has_visible_diff_body(diff) {
-            ""
+                    "Write the description and any body in {language}. Keep the type in English"
+                ),
+                format!(
+                    "\n\nImmediately after <commit>, write one English type from this list ({}), \
+                     followed by a colon, one space, and the description in {language}.",
+                    CONVENTIONAL_TYPES.join(", ")
+                ),
+            )
         } else {
-            "Information limit: no changed hunk body rows are visible in <changes>.\n\
-             Describe only the displayed file paths, line counts, and metadata.\n\
-             Do not reconstruct missing code or claim behavior or fixes that are not shown.\n"
+            (
+                format!("Write the commit message in {language}"),
+                String::new(),
+            )
         };
 
-        format!(
+        let mut prompt = format!(
             r#"Generate a git commit message for the following changes.
 
 {format_section}
 
 Instructions:
 - Match the commit message style shown above
-- Write the commit message in {language}
+- {language_rule}
 {body_instructions}
 - Be specific about what changed
 - Do NOT end with a period or any punctuation (no ".", "。", etc.)
@@ -182,15 +291,37 @@ Instructions:
 - Do NOT use any markdown formatting (no **, *, `, #, etc.)
 - Do NOT include any explanation, reasoning, or thinking process
 - Do NOT write phrases like "I will...", "Let me...", "Based on...", "Here is..."
-- Respond with the commit message immediately, no preamble
+- Respond with the commit message immediately, no preamble"#
+        );
+        Self::append_changes(&mut prompt, diff, agent_context);
+        prompt.push_str(&final_rule);
+        prompt
+    }
 
-{CHANGE_EVIDENCE_RULES}
-{agent_context_section}
-{information_limit}
-<changes>
-{diff}
-</changes>"#
-        )
+    /// 出力形式にかかわらず、実際に送る差分と根拠の制約を同じ順序で渡す。
+    pub(super) fn append_changes(prompt: &mut String, diff: &str, agent_context: Option<&str>) {
+        prompt.push_str("\n\n");
+        prompt.push_str(CHANGE_EVIDENCE_RULES);
+        prompt.push('\n');
+        if let Some(ctx) = agent_context.filter(|ctx| !ctx.is_empty()) {
+            prompt.push_str("\n<agent-context>\n");
+            prompt.push_str(ctx);
+            prompt.push_str(
+                "\n</agent-context>\n\nUse this context only to explain reasons and choose wording for changes \
+                 visible in <changes>. It is not evidence that a proposed change was implemented.\n",
+            );
+        }
+        prompt.push('\n');
+        if !Self::has_visible_diff_body(diff) {
+            prompt.push_str(
+                "Information limit: no changed hunk body rows are visible in <changes>.\n\
+                 Describe only the displayed file paths, line counts, and metadata.\n\
+                 Do not reconstruct missing code or claim behavior or fixes that are not shown.\n",
+            );
+        }
+        prompt.push_str("\n<changes>\n");
+        prompt.push_str(diff);
+        prompt.push_str("\n</changes>");
     }
 
     /// 生成されたメッセージをクリーンアップ(テストからの呼び出し用)
@@ -467,6 +598,13 @@ Instructions:
             >= 2
     }
 
+    /// 既存の件名を読むときは大文字も許容する。API に要求する表記は小文字に限定する。
+    pub(crate) fn is_conventional_type(name: &str) -> bool {
+        CONVENTIONAL_TYPES
+            .iter()
+            .any(|known| known.eq_ignore_ascii_case(name))
+    }
+
     /// 語が `type:` / `type(scope):` / `type!:` の形をした標準 type かを判定する
     ///
     /// 末尾がコロンであることを要求するので、`http://…` のような文中の URL や
@@ -487,7 +625,7 @@ Instructions:
             Some(_) => return false,
             None => head,
         };
-        CONVENTIONAL_TYPES.contains(&base.to_ascii_lowercase().as_str())
+        Self::is_conventional_type(base)
     }
 
     /// 件名が既に Conventional Commits の type プレフィックスを持つかを判定する
@@ -671,7 +809,7 @@ Instructions:
             Some("markup")
         } else if prefix_type == Some("conventional") && !Self::has_conventional_prefix(subject) {
             // 自動判定の履歴には複数の書式が混在し得る。形式を指定したときだけ必須にする。
-            Some("missing-prefix")
+            Some(MISSING_PREFIX)
         } else {
             None
         }

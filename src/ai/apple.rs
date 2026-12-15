@@ -8,7 +8,9 @@ use std::time::Duration;
 
 use crate::error::AppError;
 
-use super::prompt::{CHANGE_EVIDENCE_RULES, CONVENTIONAL_COMMITS_GUIDE, CleanedResponse};
+use super::prompt::{
+    CHANGE_EVIDENCE_RULES, CONVENTIONAL_TYPE_DESCRIPTIONS, CleanedResponse, PromptInput,
+};
 use super::service::AiService;
 
 /// `context_size()` が読めなかったときに使う値。
@@ -49,13 +51,15 @@ const COMPACTION_ATTEMPTS: usize = 4;
 /// 大きいので、この組み直しは Apple のステップに閉じている。
 pub(super) struct AppleRequest<'a> {
     pub(super) prompt: &'a str,
-    pub(super) diff: &'a str,
-    pub(super) recent_commits: &'a [String],
-    pub(super) language: &'a str,
-    pub(super) prefix_type: Option<&'a str>,
-    pub(super) with_body: bool,
-    pub(super) agent_context: Option<&'a str>,
+    pub(super) input: PromptInput<'a>,
+    pub(super) retry_for: Option<&'static str>,
     pub(super) timeout: Duration,
+}
+
+impl AppleRequest<'_> {
+    fn rebuild(&self, diff: &str) -> String {
+        PromptInput { diff, ..self.input }.tagged(self.retry_for)
+    }
 }
 
 /// 呼び出し結果。生成ログ用の計測値を添える。
@@ -167,20 +171,16 @@ impl AiService {
 
     /// Conventional Commits の type 一覧を、コロンを含まない表記で返す
     ///
-    /// 共有の `CONVENTIONAL_COMMITS_GUIDE` は `- docs: documentation only changes`
+    /// 共有の `CONVENTIONAL_TYPE_DESCRIPTIONS` は `- docs: documentation only changes`
     /// のように「type + コロン」の形で並んでおり、on-device の ~3B モデルはこれを
     /// そのままコピーして `fix: docs: README を更新` のような二重プレフィックスを
     /// 書く。実測 (2026-09-17): 縮約が必要な大きい diff 4 件すべてで発生した。
     /// `- docs = ...` に置き換えると 4 件中 0 件まで下がる。共有ガイドを parse して
     /// 作るので、type が追加されても追従する。
     fn apple_conventional_type_list() -> String {
-        CONVENTIONAL_COMMITS_GUIDE
+        CONVENTIONAL_TYPE_DESCRIPTIONS
             .lines()
-            .filter_map(|line| {
-                let entry = line.strip_prefix("- ")?;
-                let (name, description) = entry.split_once(": ")?;
-                Some(format!("- {} = {}", name, description))
-            })
+            .map(|line| line.replacen(": ", " = ", 1))
             .collect::<Vec<_>>()
             .join("\n")
     }
@@ -283,20 +283,9 @@ impl AiService {
             return Ok((req.prompt.to_string(), measured, false));
         }
 
-        let rebuild = |diff: &str| {
-            Self::build_prompt(
-                diff,
-                req.recent_commits,
-                req.language,
-                req.prefix_type,
-                req.with_body,
-                req.agent_context,
-            )
-        };
-
         // diff 以外(指示文・直近コミット・agent context)は縮まないので、
         // 比例計算は diff ぶんのトークンだけを対象にする
-        let skeleton_tokens = measure(&rebuild(""))?;
+        let skeleton_tokens = measure(&req.rebuild(""))?;
         if input_budget <= skeleton_tokens {
             return Err(AppError::AiProviderInputError(format!(
                 "Apple Intelligence: diff を除いた指示文だけでコンテキスト上限を超えます \
@@ -307,7 +296,7 @@ impl AiService {
         let diff_budget = input_budget - skeleton_tokens;
 
         let mut diff_tokens = measured.saturating_sub(skeleton_tokens).max(1);
-        let mut diff_chars = req.diff.chars().count();
+        let mut diff_chars = req.input.diff.chars().count();
         let mut last_tokens = measured;
 
         for _ in 0..COMPACTION_ATTEMPTS {
@@ -317,8 +306,8 @@ impl AiService {
             if next_chars == 0 {
                 break;
             }
-            let compacted = Self::compact_diff_for_apple(req.diff, next_chars);
-            let prompt = rebuild(&compacted);
+            let compacted = Self::compact_diff_for_apple(req.input.diff, next_chars);
+            let prompt = req.rebuild(&compacted);
             last_tokens = measure(&prompt)?;
             if last_tokens <= input_budget {
                 return Ok((prompt, last_tokens, true));
@@ -409,16 +398,16 @@ impl AiService {
         })?;
 
         let instructions = Self::build_apple_instructions(
-            req.language,
-            req.prefix_type,
-            !req.recent_commits.is_empty(),
+            req.input.language,
+            req.input.prefix_type,
+            !req.input.recent_commits.is_empty(),
         );
 
         // on-device モデルのコンテキストは実測で 4096 トークンしかなく、git-sc が
         // 全プロバイダー共通で許している 10000 文字の diff はこれを超えうる
         // (実リポジトリの 120 コミットで 7〜8%)。渡す前に収める
         let context_tokens = model.context_size().unwrap_or(FALLBACK_CONTEXT_TOKENS);
-        let response_limit = Self::apple_response_reserve(req.with_body);
+        let response_limit = Self::apple_response_reserve(req.input.with_body);
         let input_budget = context_tokens.saturating_sub(response_limit + TEMPLATE_OVERHEAD_TOKENS);
 
         let (prompt, measured_input_tokens, compacted) =
@@ -510,6 +499,31 @@ mod tests {
                 missing_body
             );
         }
+    }
+
+    #[test]
+    fn compaction_preserves_prefix_correction_once() {
+        let diff = sample_diff(4);
+        let input = PromptInput {
+            diff: &diff,
+            recent_commits: &[],
+            language: "Japanese",
+            prefix_type: Some("conventional"),
+            with_body: true,
+            agent_context: Some("context"),
+        };
+        let retry_for = AiService::subject_defect("種別なし", input.prefix_type);
+        let request = AppleRequest {
+            prompt: &input.tagged(retry_for),
+            input,
+            retry_for,
+            timeout: Duration::from_secs(60),
+        };
+        assert_eq!(request.rebuild(&diff), request.prompt);
+        let compacted = request.rebuild(&AiService::compact_diff_for_apple(&diff, 120));
+        assert!(compacted.contains("no changed hunk body rows"));
+        assert!(compacted.contains("<agent-context>"));
+        assert_eq!(compacted.matches("missing a valid English type").count(), 1);
     }
 
     /// 本文を削ってもファイル一覧は残すこと

@@ -9,7 +9,7 @@ use super::api::ApiProvider;
 #[cfg(all(target_os = "macos", feature = "apple-ai"))]
 use super::apple::{AppleOutcome, AppleRequest};
 use super::process::TempFile;
-use super::prompt::CleanedResponse;
+use super::prompt::{CleanedResponse, CommitPrompt, PromptCache, PromptInput};
 use crate::config::{
     ApiKeys, CLAUDE_API_MODEL, Config, ModelsConfig, OPENAI_API_MODEL, ProviderStep,
     canonical_provider_key,
@@ -833,14 +833,15 @@ impl AiService {
         silent: bool,
         agent_context: Option<&str>,
     ) -> Result<(String, &'static str), AppError> {
-        self.generate_commit_message_internal(
+        let input = PromptInput {
             diff,
             recent_commits,
+            language: self.language(),
             prefix_type,
             with_body,
-            silent,
             agent_context,
-        )
+        };
+        self.generate_commit_message_internal(input, silent)
     }
 
     /// diff に含まれる変更ファイル数(= diff ブロック数)を数える
@@ -870,50 +871,51 @@ impl AiService {
         })
     }
 
-    /// 内部実装: コミットメッセージ生成
-    /// 返り値: (メッセージ, プロバイダー名)
-    fn generate_commit_message_internal(
-        &self,
-        diff: &str,
-        recent_commits: &[String],
-        prefix_type: Option<&str>,
-        with_body: bool,
-        silent: bool,
-        agent_context: Option<&str>,
-    ) -> Result<(String, &'static str), AppError> {
-        let prompt = Self::build_prompt(
-            diff,
-            recent_commits,
-            &self.language,
-            prefix_type,
-            with_body,
-            agent_context,
+    fn print_debug_prompt(&self, prompt: &str) {
+        let separator = "─".repeat(50).dimmed();
+        Self::emit_debug_line(
+            self.debug_to_stderr,
+            &format!(
+                "\n{}\n{separator}\n{prompt}\n{separator}\n{}\n",
+                "=== DEBUG: AI Prompt ===".yellow().bold(),
+                "=== END DEBUG ===".yellow().bold(),
+            ),
         );
-        let mut last_error = None;
+    }
 
-        // 生成ログ: プロンプトと、その素材の特徴を残す。プロンプト全文を保存するかは
-        // 詳細度設定が決めるので、ここでは常に渡す。
+    /// 生成ログは最初に実際に送信した形式で残す。
+    fn record_generation_input(&self, input: PromptInput<'_>, prompt: &str) {
         if let Some(dev_log) = &self.dev_log {
             dev_log.set_generation_input(
                 Input {
-                    diff_bytes: diff.len(),
-                    diff_lines: diff.lines().count(),
-                    files_changed: Self::count_diff_blocks(diff),
-                    diff_digest: crate::devlog::digest(diff),
-                    language: self.language.clone(),
-                    prefix_mode: prefix_type.unwrap_or("auto").to_string(),
-                    recent_commits: recent_commits.to_vec(),
-                    agent_context_bytes: agent_context.map_or(0, str::len),
+                    diff_bytes: input.diff.len(),
+                    diff_lines: input.diff.lines().count(),
+                    files_changed: Self::count_diff_blocks(input.diff),
+                    diff_digest: crate::devlog::digest(input.diff),
+                    language: input.language.to_owned(),
+                    prefix_mode: input.prefix_type.unwrap_or("auto").to_owned(),
+                    recent_commits: input.recent_commits.to_vec(),
+                    agent_context_bytes: input.agent_context.map_or(0, str::len),
                 },
-                &prompt,
+                prompt,
                 // 予定していたチェーン。どの step まで到達したかを attempts と
                 // 突き合わせられるようにする(env の値は資格情報を含みうるので入れない)
                 self.steps.iter().map(Self::step_plan_label).collect(),
             );
         }
+    }
 
+    fn generate_commit_message_internal(
+        &self,
+        input: PromptInput<'_>,
+        silent: bool,
+    ) -> Result<(String, &'static str), AppError> {
+        let mut last_error = None;
+        let prompts = PromptCache::new(input);
+        let mut previous_format = None;
         // 応答を包んでいたタグ名を prefix として復元してよいかは、ステップに依らず決まる
-        let expects_conventional = Self::expects_conventional_format(prefix_type, recent_commits);
+        let expects_conventional =
+            Self::expects_conventional_format(input.prefix_type, input.recent_commits);
 
         let defaults = ModelsConfig::default();
         for step in &self.steps {
@@ -938,38 +940,43 @@ impl AiService {
             }
 
             // 同じモデルでの件名の再生成は、欠陥の種類が変わっても一度だけ。
-            let mut can_retry_subject = true;
+            let mut retry_for = None;
 
             for retry in 0.. {
+                let prompt = prompts.for_provider(provider, retry_for);
+                let format = std::mem::discriminant(prompt);
+                if previous_format.is_none() {
+                    self.record_generation_input(input, prompt.text());
+                }
+                if self.debug && previous_format != Some(format) {
+                    self.print_debug_prompt(prompt.text());
+                }
+                previous_format = Some(format);
+
                 // Apple Intelligence: fm-rs feature 有効時はネイティブ呼び出し
                 #[cfg(all(target_os = "macos", feature = "apple-ai"))]
                 let result = if matches!(provider, AiProvider::AppleIntelligence) {
-                    // プロンプトだけでなくその素材も渡す。on-device のコンテキストは
-                    // 4096 トークンしかなく、収まらないときは Apple のステップに限って
-                    // diff を縮めて組み直すため
                     let request = AppleRequest {
-                        prompt: &prompt,
-                        diff,
-                        recent_commits,
-                        language: &self.language,
-                        prefix_type,
-                        with_body,
-                        agent_context,
+                        prompt: prompt.text(),
+                        input,
+                        retry_for,
                         timeout: Duration::from_secs(self.timeout_seconds),
                     };
                     self.call_apple_step(&provider, step, model, &request, retry, silent)
                 } else {
-                    self.call_provider(&provider, step, model, &prompt, retry)
+                    self.call_provider(&provider, step, model, prompt, retry)
                 };
                 #[cfg(not(all(target_os = "macos", feature = "apple-ai")))]
-                let result = self.call_provider(&provider, step, model, &prompt, retry);
+                let result = self.call_provider(&provider, step, model, prompt, retry);
 
                 match result {
                     Ok(CleanedResponse {
                         message,
                         envelope_tag,
                     }) => {
-                        if let Some(reason) = Self::message_format_violation(&message, with_body) {
+                        if let Some(reason) =
+                            Self::message_format_violation(&message, input.with_body)
+                        {
                             self.update_dev_log_attempt(
                                 Some(message),
                                 vec![reason.into()],
@@ -994,7 +1001,7 @@ impl AiService {
                         };
 
                         let subject = message.lines().next().unwrap_or_default();
-                        if let Some(defect) = Self::subject_defect(subject, prefix_type) {
+                        if let Some(defect) = Self::subject_defect(subject, input.prefix_type) {
                             if !silent {
                                 eprintln!(
                                     "  {} {} returned a {} message ({}){}",
@@ -1002,11 +1009,15 @@ impl AiService {
                                     Self::step_label(&provider, step, model),
                                     defect,
                                     subject.dimmed(),
-                                    if can_retry_subject { "; retrying" } else { "" }
+                                    if retry_for.is_none() {
+                                        "; retrying"
+                                    } else {
+                                        ""
+                                    }
                                 );
                             }
-                            if can_retry_subject {
-                                can_retry_subject = false;
+                            if retry_for.is_none() {
+                                retry_for = Some(defect);
                                 self.update_dev_log_attempt(
                                     Some(message),
                                     vec![defect.into()],
@@ -1042,7 +1053,7 @@ impl AiService {
                         if matches!(e, AppError::AiModelUnavailable(_)) && !model.is_empty() {
                             // 設定モデル → 同梱モデル → CLI 既定。同じ引数では再試行しない。
                             model = if model == bundled { "" } else { bundled };
-                            can_retry_subject = true;
+                            retry_for = None;
                             self.update_dev_log_attempt(
                                 None,
                                 vec!["model_unavailable".into()],
@@ -1082,7 +1093,7 @@ impl AiService {
         provider: &AiProvider,
         step: &ProviderStep,
         model: &str,
-        prompt: &str,
+        prompt: &CommitPrompt,
         retry: u32,
     ) -> Result<CleanedResponse, AppError> {
         let Some(dev_log) = self.dev_log.clone() else {
@@ -1144,7 +1155,7 @@ impl AiService {
         provider: &AiProvider,
         step: &ProviderStep,
         model: &str,
-        prompt: &str,
+        prompt: &CommitPrompt,
         captured: &mut CapturedOutput,
     ) -> Result<CleanedResponse, AppError> {
         if let AiProvider::Api(api) = provider {
@@ -1170,6 +1181,9 @@ impl AiService {
                 Duration::from_secs(self.timeout_seconds),
                 &self.api_keys,
             )?;
+            if let Some(output) = prompt.output() {
+                return output.parse(&captured.stdout);
+            }
             let cleaned = Self::clean_message_detailed(captured.stdout.trim());
             if cleaned.message.is_empty() {
                 return Err(AppError::AiProviderEmptyResponse(format!(
@@ -1180,6 +1194,7 @@ impl AiService {
             return Ok(cleaned);
         }
 
+        let prompt = prompt.text();
         // opencode / grok は一時ファイル経由でプロンプトを渡す。
         // opencode は stdin サポートが不明確なため、grok は `--prompt-file` を使うと
         // `-p <PROMPT>` で長大な diff を渡すより堅牢(引数長制限や cmd.exe 経由の
@@ -1499,6 +1514,65 @@ mod tests {
             expected,
             prefix_type
         );
+    }
+
+    #[rstest]
+    #[case(false, "Japanese")]
+    #[case(true, "English")]
+    fn test_explicit_conventional_prompt_ends_with_type_rule(
+        #[case] with_body: bool,
+        #[case] language: &str,
+    ) {
+        let history = ["feat: previous change".to_string()];
+        let build =
+            |prefix| AiService::build_prompt("diff", &history, language, prefix, with_body, None);
+        let prompt = build(Some("conventional"));
+        let (_, rule) = prompt.rsplit_once("</changes>").unwrap();
+        assert!(rule.contains("Immediately after <commit>"));
+        assert!(rule.contains(&crate::ai::prompt::CONVENTIONAL_TYPES.join(", ")));
+        assert!(rule.contains(&format!(
+            "a colon, one space, and the description in {language}"
+        )));
+        assert!(!prompt.contains("e.g. <commit>"));
+        for prefix in [
+            None,
+            Some("plain"),
+            Some("none"),
+            Some("bracket"),
+            Some("emoji"),
+        ] {
+            assert!(build(prefix).ends_with("</changes>"));
+        }
+    }
+
+    #[test]
+    fn test_fallback_reuses_prompts_without_carrying_over_prefix_correction() {
+        let input = PromptInput {
+            diff: "diff",
+            recent_commits: &[],
+            language: "Japanese",
+            prefix_type: Some("conventional"),
+            with_body: false,
+            agent_context: None,
+        };
+        let prompts = PromptCache::new(input);
+        let first = prompts.for_provider(AiProvider::Claude, None);
+        let missing = AiService::subject_defect("種別なし", input.prefix_type);
+        let retry = prompts.for_provider(AiProvider::Claude, missing);
+        assert!(retry.text().contains("missing a valid English type"));
+        assert!(!first.text().contains("missing a valid English type"));
+        assert!(std::ptr::eq(
+            first,
+            prompts.for_provider(AiProvider::Codex, None)
+        ));
+
+        let api = prompts.for_provider(AiProvider::Api(ApiProvider::Claude), missing);
+        assert!(api.output().is_some());
+        assert!(!api.text().contains("<commit>"));
+        assert!(std::ptr::eq(
+            api,
+            prompts.for_provider(AiProvider::Api(ApiProvider::OpenAi), None)
+        ));
     }
 
     /// プロンプトは応答を `<commit></commit>` で囲むよう指示する(打ち切り対策)。
@@ -3281,7 +3355,7 @@ mod tests {
                 &AiProvider::Opencode,
                 &step,
                 "mock/model",
-                "prompt",
+                &CommitPrompt::Tagged("prompt".into()),
                 &mut captured,
             )
             .unwrap();
@@ -3292,7 +3366,7 @@ mod tests {
                 &AiProvider::Opencode,
                 &step,
                 "mock/model",
-                "prompt",
+                &CommitPrompt::Tagged("prompt".into()),
                 &mut captured,
             )
             .unwrap_err();
@@ -3520,20 +3594,33 @@ mod tests {
         prefix_type: Option<&str>,
         with_body: bool,
     ) -> Option<Result<String, AppError>> {
+        try_apple_with_language(diff, prefix_type, with_body, "English")
+    }
+
+    #[cfg(all(target_os = "macos", feature = "apple-ai"))]
+    fn try_apple_with_language(
+        diff: &str,
+        prefix_type: Option<&str>,
+        with_body: bool,
+        language: &str,
+    ) -> Option<Result<String, AppError>> {
         let model = fm_rs::SystemLanguageModel::new().ok()?;
         if model.ensure_available().is_err() {
             return None;
         }
-        let prompt = AiService::build_prompt(diff, &[], "English", prefix_type, with_body, None);
+        let input = PromptInput {
+            diff,
+            recent_commits: &[],
+            language,
+            prefix_type,
+            with_body,
+            agent_context: None,
+        };
         Some(
             AiService::call_apple_intelligence_native(&AppleRequest {
-                prompt: &prompt,
-                diff,
-                recent_commits: &[],
-                language: "English",
-                prefix_type,
-                with_body,
-                agent_context: None,
+                prompt: &input.tagged(None),
+                input,
+                retry_for: None,
                 timeout: Duration::from_secs(60),
             })
             .map(|outcome| outcome.cleaned.message),
@@ -3927,24 +4014,7 @@ mod tests {
         diff: &str,
         prefix_type: Option<&str>,
     ) -> Option<Result<String, AppError>> {
-        let model = fm_rs::SystemLanguageModel::new().ok()?;
-        if model.ensure_available().is_err() {
-            return None;
-        }
-        let prompt = AiService::build_prompt(diff, &[], "Japanese", prefix_type, false, None);
-        Some(
-            AiService::call_apple_intelligence_native(&AppleRequest {
-                prompt: &prompt,
-                diff,
-                recent_commits: &[],
-                language: "Japanese",
-                prefix_type,
-                with_body: false,
-                agent_context: None,
-                timeout: Duration::from_secs(60),
-            })
-            .map(|outcome| outcome.cleaned.message),
-        )
+        try_apple_with_language(diff, prefix_type, false, "Japanese")
     }
 
     #[cfg(all(target_os = "macos", feature = "apple-ai"))]

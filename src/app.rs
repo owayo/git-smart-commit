@@ -25,9 +25,6 @@ pub enum PrefixMode {
 
 /// 有効な prefix_type 値
 const VALID_PREFIX_TYPES: &[&str] = &["conventional", "bracket", "colon", "emoji", "plain", "none"];
-const CONVENTIONAL_TYPES: &[&str] = &[
-    "feat", "fix", "docs", "style", "refactor", "perf", "test", "build", "ci", "chore", "revert",
-];
 
 /// prefix_type が有効かどうかを検証
 fn is_valid_prefix_type(prefix_type: &str) -> bool {
@@ -53,10 +50,7 @@ fn extract_conventional_body(message: &str) -> Option<&str> {
         header
     };
 
-    let is_conventional = CONVENTIONAL_TYPES
-        .iter()
-        .any(|known| known.eq_ignore_ascii_case(commit_type));
-    if !is_conventional {
+    if !AiService::is_conventional_type(commit_type) {
         return None;
     }
 
@@ -513,38 +507,6 @@ impl App {
         }
     }
 
-    /// デバッグモード時にプロンプトを表示
-    fn print_debug_prompt(
-        &self,
-        diff: &str,
-        recent_commits: &[String],
-        prefix_type: Option<&str>,
-        with_body: bool,
-        agent_context: Option<&str>,
-        use_stderr: bool,
-    ) {
-        let prompt = AiService::build_prompt(
-            diff,
-            recent_commits,
-            self.ai.language(),
-            prefix_type,
-            with_body,
-            agent_context,
-        );
-        macro_rules! debug_out {
-            ($($arg:tt)*) => {
-                if use_stderr { eprintln!($($arg)*) } else { println!($($arg)*) }
-            };
-        }
-        debug_out!();
-        debug_out!("{}", "=== DEBUG: AI Prompt ===".yellow().bold());
-        debug_out!("{}", "─".repeat(50).dimmed());
-        debug_out!("{}", prompt);
-        debug_out!("{}", "─".repeat(50).dimmed());
-        debug_out!("{}", "=== END DEBUG ===".yellow().bold());
-        debug_out!();
-    }
-
     fn print_recent_commits_for_auto(&self, cli: &Cli, recent_commits: &[String]) {
         if cli.quiet {
             return;
@@ -607,16 +569,6 @@ impl App {
 
         let (prefix_type, commits) =
             Self::generation_params_for_prefix_mode(&prefix_mode, recent_commits, is_squash);
-        if cli.debug {
-            self.print_debug_prompt(
-                diff,
-                commits,
-                prefix_type,
-                cli.with_body,
-                agent_context,
-                silent,
-            );
-        }
         let (mut message, provider_name) = self.ai.generate_commit_message(
             diff,
             commits,
