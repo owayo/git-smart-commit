@@ -51,6 +51,8 @@ git-sc は、ステージした差分を読み取り、リポジトリの書式�
 
 ## 動作環境
 
+配布対象は macOS (Apple Silicon)、Linux (x86_64, ARM64)、Windows (x64) です。
+
 - **Git**: 必須
 - **AI プロバイダー**（少なくとも 1 つ）:
   - OpenAI API または Claude API: API キーをグローバル設定の `[api_keys]` または環境変数に設定
@@ -62,6 +64,8 @@ git-sc は、ステージした差分を読み取り、リポジトリの書式�
   - Apple Intelligence: macOS 26 以降と Apple Silicon が必要で、ソースからビルドした場合だけ使えます（後述）
 
 プロバイダーごとの起動のしかたと、プラットフォームによる違いは [docs/providers.ja.md](docs/providers.ja.md) にまとめています。
+
+ビルドとテストの手順は[開発ガイド](docs/development.ja.md)にあります。
 
 ## インストール
 
@@ -88,16 +92,16 @@ cargo install --git https://github.com/owayo/git-smart-commit --locked
 
 ### GitHub Releases から
 
-[Releases](https://github.com/owayo/git-smart-commit/releases/latest) から自分の環境のアーカイブを取得して展開し、`git-sc` を `PATH` の通った場所に置きます。各リリースには、取得したファイルを確かめるための `SHA256SUMS-<版>.txt` も添付しています。
+[Releases](https://github.com/owayo/git-smart-commit/releases/latest) から自分の環境のアーカイブを取得して展開し、`git-sc` を `PATH` の通った場所に置きます。各リリースには、取得したファイルを確かめるための `SHA256SUMS-<バージョン>.txt` も添付しています。
 
 | プラットフォーム | ファイル |
 |---|---|
-| Linux (x86_64, GNU) | `git-sc-<版>-x86_64-unknown-linux-gnu.tar.gz` |
-| Linux (x86_64, musl) | `git-sc-<版>-x86_64-unknown-linux-musl.tar.gz` |
-| Linux (ARM64, GNU) | `git-sc-<版>-aarch64-unknown-linux-gnu.tar.gz` |
-| Linux (ARM64, musl) | `git-sc-<版>-aarch64-unknown-linux-musl.tar.gz` |
-| macOS (Apple Silicon) | `git-sc-<版>-aarch64-apple-darwin.tar.gz` |
-| Windows (x86_64) | `git-sc-<版>-x86_64-pc-windows-msvc.zip` |
+| Linux (x86_64, GNU) | `git-sc-<バージョン>-x86_64-unknown-linux-gnu.tar.gz` |
+| Linux (x86_64, musl) | `git-sc-<バージョン>-x86_64-unknown-linux-musl.tar.gz` |
+| Linux (ARM64, GNU) | `git-sc-<バージョン>-aarch64-unknown-linux-gnu.tar.gz` |
+| Linux (ARM64, musl) | `git-sc-<バージョン>-aarch64-unknown-linux-musl.tar.gz` |
+| macOS (Apple Silicon) | `git-sc-<バージョン>-aarch64-apple-darwin.tar.gz` |
+| Windows (x86_64) | `git-sc-<バージョン>-x86_64-pc-windows-msvc.zip` |
 
 macOS でブラウザから取得した場合は、実行の前に隔離属性を外します: `xattr -d com.apple.quarantine git-sc`。
 
@@ -239,36 +243,6 @@ Claude Code が止まるたびにコミットするには、`~/.claude/settings.
 ```
 
 [claw-hooks](https://github.com/owayo/claw-hooks) と併用すると、エージェントが直前に行った作業の要約が `CLAW_HOOKS_AGENT_MESSAGE` で git-sc に渡り、差分だけでは読み取れない変更の意図までメッセージに反映されます。VS Code では拡張機能 [Git-SC (Smart Commit)](https://marketplace.visualstudio.com/items?itemName=owayo.vscode-git-smart-commit) から使えます。連携の詳細は [docs/integrations.ja.md](docs/integrations.ja.md) にあります。
-
-## 開発
-
-<!-- standard:dev:start -->
-[mise](https://mise.jdx.dev/) が必要です。ツールの版は `mise.toml` で固定しています。
-
-```bash
-make setup   # ツールチェーン (mise) と依存を取得する
-make ci      # CI と同じ検査 (書き換えない)
-```
-
-| コマンド | 説明 |
-|---|---|
-| `make setup` | ツールチェーン (mise) と依存を取得する |
-| `make build` | デバッグ版をビルドする |
-| `make release` | リリース版をビルドする |
-| `make test` | テストを実行する |
-| `make lint` | clippy を警告ゼロで通す |
-| `make fmt` | コードを整形する (書き換える) |
-| `make fmt-check` | 整形済みかを確かめる (書き換えない) |
-| `make check` | 整形と静的検査 (書き換えない) |
-| `make ci` | CI と同じ検査 (書き換えない) |
-| `make install` | リリース版を INSTALL_PATH (既定 /usr/local/bin) に入れる |
-| `make uninstall` | INSTALL_PATH から取り除く |
-| `make clean` | ビルド成果物を消す |
-
-`make` でターゲットの一覧を表示します。リリースは GitHub Actions で行います (**Actions → Release → Run workflow**)。
-<!-- standard:dev:end -->
-
-macOS の `make build`・`make release`・`make install`・`make lint` は、Apple Intelligence プロバイダーもビルドします。このプロバイダーは [fm-rs](https://github.com/blacktop/fm-rs) 経由で Swift のコードをビルドするので、macOS 26 SDK 以降を含む Xcode が必要です。Linux の CI と配布するバイナリはこの機能なしでビルドするため、`make lint` は機能なしと機能ありの両方で clippy を通します。
 
 ## ライセンス
 

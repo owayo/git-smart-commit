@@ -382,3 +382,7 @@ cargo test -- --nocapture     # Show println! output
 - **tempfile**: Temporary file/directory management for tests
 - **assert_cmd**: CLI integration testing
 - **predicates**: Assertion matchers for assert_cmd
+
+## Development documentation
+
+Keep the [development guide](docs/development.md) in sync with the build and test commands. Record significant design decisions, their rationale, and alternatives in numbered files under `docs/adr/`. Add each number, title, status, and link to `docs/adr/README.md`.

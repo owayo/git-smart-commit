@@ -51,6 +51,8 @@ It is built to run unattended from a coding agent's stop hook (`git-sc --all --y
 
 ## Requirements
 
+Release binaries are available for macOS (Apple Silicon), Linux (x86_64, ARM64), and Windows (x64).
+
 - **Git**: Required
 - **AI Provider** (at least one):
   - OpenAI API or Claude API with an API key in global `[api_keys]` settings or the environment
@@ -62,6 +64,8 @@ It is built to run unattended from a coding agent's stop hook (`git-sc --all --y
   - Apple Intelligence: macOS 26+ with Apple Silicon, and only in builds from source (see below)
 
 How git-sc launches each provider, and what differs per platform, is in [docs/providers.md](docs/providers.md).
+
+See the [development guide](docs/development.md) for build and test instructions.
 
 ## Installation
 
@@ -239,36 +243,6 @@ Add to `~/.claude/settings.json` to commit whenever Claude Code stops:
 ```
 
 With [claw-hooks](https://github.com/owayo/claw-hooks), the agent's last activity summary reaches git-sc through `CLAW_HOOKS_AGENT_MESSAGE`, and the message reflects the intent behind the change rather than only the raw diff. The [Git-SC (Smart Commit)](https://marketplace.visualstudio.com/items?itemName=owayo.vscode-git-smart-commit) extension brings git-sc to VS Code. More on both in [docs/integrations.md](docs/integrations.md).
-
-## Development
-
-<!-- standard:dev:start -->
-Requires [mise](https://mise.jdx.dev/). Tool versions are pinned in `mise.toml`.
-
-```bash
-make setup   # Install the toolchain (mise) and dependencies
-make ci      # Run the same checks as CI (no changes)
-```
-
-| Command | Description |
-|---|---|
-| `make setup` | Install the toolchain (mise) and dependencies |
-| `make build` | Build a debug binary |
-| `make release` | Build a release binary |
-| `make test` | Run the tests |
-| `make lint` | Run clippy with warnings as errors |
-| `make fmt` | Format the code (rewrites files) |
-| `make fmt-check` | Check the formatting (no changes) |
-| `make check` | Run fmt-check and lint (no changes) |
-| `make ci` | Run the same checks as CI (no changes) |
-| `make install` | Install the release binary to INSTALL_PATH (default /usr/local/bin) |
-| `make uninstall` | Remove the binary from INSTALL_PATH |
-| `make clean` | Remove build artifacts |
-
-Run `make` to list every target. Releases are published from GitHub Actions (**Actions → Release → Run workflow**).
-<!-- standard:dev:end -->
-
-On macOS, `make build`, `make release`, `make install`, and `make lint` compile the Apple Intelligence provider, which builds Swift code through [fm-rs](https://github.com/blacktop/fm-rs) and needs Xcode with the macOS 26 SDK or later. `make lint` runs clippy both without and with that feature, because the Linux CI and the released binaries build without it.
 
 ## License
 
