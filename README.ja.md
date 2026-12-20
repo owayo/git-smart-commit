@@ -80,7 +80,7 @@ winget install owayo.git-sc
 
 ### Cargo
 
-Rust 1.99 以上が必要です。
+Rust 1.100 以上が必要です。
 
 ```bash
 cargo install --git https://github.com/owayo/git-smart-commit --locked
@@ -88,15 +88,16 @@ cargo install --git https://github.com/owayo/git-smart-commit --locked
 
 ### GitHub Releases から
 
-[Releases](https://github.com/owayo/git-smart-commit/releases/latest) から自分の環境のアーカイブを取得して展開し、`git-sc` を `PATH` の通った場所に置きます。各リリースには、取得したファイルを確かめるための `SHA256SUMS` も添付しています。
+[Releases](https://github.com/owayo/git-smart-commit/releases/latest) から自分の環境のアーカイブを取得して展開し、`git-sc` を `PATH` の通った場所に置きます。各リリースには、取得したファイルを確かめるための `SHA256SUMS-<版>.txt` も添付しています。
 
 | プラットフォーム | ファイル |
 |---|---|
-| Linux (x86_64) | `git-sc-x86_64-unknown-linux-gnu.tar.gz` |
-| Linux (ARM64) | `git-sc-aarch64-unknown-linux-gnu.tar.gz` |
-| macOS (Intel) | `git-sc-x86_64-apple-darwin.tar.gz` |
-| macOS (Apple Silicon) | `git-sc-aarch64-apple-darwin.tar.gz` |
-| Windows (x86_64) | `git-sc-x86_64-pc-windows-msvc.zip` |
+| Linux (x86_64, GNU) | `git-sc-<版>-x86_64-unknown-linux-gnu.tar.gz` |
+| Linux (x86_64, musl) | `git-sc-<版>-x86_64-unknown-linux-musl.tar.gz` |
+| Linux (ARM64, GNU) | `git-sc-<版>-aarch64-unknown-linux-gnu.tar.gz` |
+| Linux (ARM64, musl) | `git-sc-<版>-aarch64-unknown-linux-musl.tar.gz` |
+| macOS (Apple Silicon) | `git-sc-<版>-aarch64-apple-darwin.tar.gz` |
+| Windows (x86_64) | `git-sc-<版>-x86_64-pc-windows-msvc.zip` |
 
 macOS でブラウザから取得した場合は、実行の前に隔離属性を外します: `xattr -d com.apple.quarantine git-sc`。
 
@@ -136,7 +137,7 @@ API キーを `~/.config/git-sc/config.toml` の `[api_keys]` に設定します
 
 ステージ済みの変更からコミットメッセージを生成し、プレビューします。
 
-```sh
+```bash
 git-sc -n -p openai-api
 git-sc -n -p claude-api
 ```
@@ -176,6 +177,7 @@ git-sc -g abc1234 -b        # 詳細な本文付き
 - `commit.cleanup = strip` を設定していても、生成したメッセージの `#` 行を保持します。`#123` のようなチケット番号付きの件名も消えません。
 
 空白やインデントだけの変更もプロンプトに含め、コミットできます。`.git-sc-ignore` に一致するファイルの本文は省略します。リンク切れを含め、除外設定を読み込めない場合は処理を中止します。
+
 `log.showRoot = false` を設定していても、最初のコミットの差分を取得し、`--amend`・`--reword`・`--generate-for` でメッセージを生成できます。
 
 すべてのコマンドとオプション、履歴を書き換える各モードが実行前に確かめる内容は [docs/cli-reference.ja.md](docs/cli-reference.ja.md) を参照してください。
@@ -254,7 +256,6 @@ make ci      # CI と同じ検査 (書き換えない)
 | `make build` | デバッグ版をビルドする |
 | `make release` | リリース版をビルドする |
 | `make test` | テストを実行する |
-| `make test-install` | Cargo の出力先を変更した場合のインストールを検証する |
 | `make lint` | clippy を警告ゼロで通す |
 | `make fmt` | コードを整形する (書き換える) |
 | `make fmt-check` | 整形済みかを確かめる (書き換えない) |

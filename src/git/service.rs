@@ -1669,7 +1669,7 @@ impl GitService {
         }
 
         // n=1 の場合は amend で処理。ただし HEAD がマージコミットの場合は
-        // 通常の reword と同様に拒否する（CLAUDE.md の API 保証を維持するため、
+        // 通常の reword と同様に拒否する（AGENTS.md の API 保証を維持するため、
         // 内部経路で呼ばれても安全に動作するようにする）。
         if n == 1 {
             if self.has_merge_commits_in_range(1)? {
@@ -3789,7 +3789,7 @@ index 555..666 100644
     /// HEAD がマージコミットの場合は `reword_commit(1, ...)` を直接呼んでも
     /// `HasMergeCommits` で拒否されることを確認する。
     /// app.rs 側で事前チェックされる経路だけでなく、ライブラリ層単独でも
-    /// CLAUDE.md の保証を維持する境界値テスト。
+    /// AGENTS.md の保証を維持する境界値テスト。
     #[test]
     fn test_reword_commit_n1_rejects_merge_head() {
         let temp_dir = setup_temp_git_repo();

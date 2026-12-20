@@ -80,7 +80,7 @@ winget install owayo.git-sc
 
 ### Cargo
 
-Requires Rust 1.99 or later.
+Requires Rust 1.100 or later.
 
 ```bash
 cargo install --git https://github.com/owayo/git-smart-commit --locked
@@ -88,15 +88,16 @@ cargo install --git https://github.com/owayo/git-smart-commit --locked
 
 ### From GitHub Releases
 
-Download the archive for your platform from [Releases](https://github.com/owayo/git-smart-commit/releases/latest), extract it, and put `git-sc` on your `PATH`. Each release also includes `SHA256SUMS` for checking the downloads.
+Download the archive for your platform from [Releases](https://github.com/owayo/git-smart-commit/releases/latest), extract it, and put `git-sc` on your `PATH`. Each release also includes `SHA256SUMS-<version>.txt` for checking the downloads.
 
 | Platform | Archive |
 |---|---|
-| Linux (x86_64) | `git-sc-x86_64-unknown-linux-gnu.tar.gz` |
-| Linux (ARM64) | `git-sc-aarch64-unknown-linux-gnu.tar.gz` |
-| macOS (Intel) | `git-sc-x86_64-apple-darwin.tar.gz` |
-| macOS (Apple Silicon) | `git-sc-aarch64-apple-darwin.tar.gz` |
-| Windows (x86_64) | `git-sc-x86_64-pc-windows-msvc.zip` |
+| Linux (x86_64, GNU) | `git-sc-<version>-x86_64-unknown-linux-gnu.tar.gz` |
+| Linux (x86_64, musl) | `git-sc-<version>-x86_64-unknown-linux-musl.tar.gz` |
+| Linux (ARM64, GNU) | `git-sc-<version>-aarch64-unknown-linux-gnu.tar.gz` |
+| Linux (ARM64, musl) | `git-sc-<version>-aarch64-unknown-linux-musl.tar.gz` |
+| macOS (Apple Silicon) | `git-sc-<version>-aarch64-apple-darwin.tar.gz` |
+| Windows (x86_64) | `git-sc-<version>-x86_64-pc-windows-msvc.zip` |
 
 On macOS, if you downloaded the archive with a browser, remove the quarantine attribute before running it: `xattr -d com.apple.quarantine git-sc`.
 
@@ -136,7 +137,7 @@ Set your API key under `[api_keys]` in `~/.config/git-sc/config.toml`. Use `open
 
 Preview a commit message for your staged changes.
 
-```sh
+```bash
 git-sc -n -p openai-api
 git-sc -n -p claude-api
 ```
@@ -176,6 +177,7 @@ When you run it from a script or a hook:
 - Generated messages keep lines beginning with `#`, including ticket prefixes such as `#123`, even when `commit.cleanup = strip` is configured.
 
 Whitespace and indentation changes are included in the prompt, including commits containing only whitespace changes. `.git-sc-ignore` still removes matching file contents; unreadable ignore files, including broken symlinks, stop the run.
+
 Root commit diffs remain available for `--amend`, `--reword`, and `--generate-for` even when `log.showRoot = false` is configured.
 
 For every command and option, and exactly what each history-rewriting mode checks before it runs, see [docs/cli-reference.md](docs/cli-reference.md).
@@ -254,7 +256,6 @@ make ci      # Run the same checks as CI (no changes)
 | `make build` | Build a debug binary |
 | `make release` | Build a release binary |
 | `make test` | Run the tests |
-| `make test-install` | Verify installation with a custom Cargo output directory |
 | `make lint` | Run clippy with warnings as errors |
 | `make fmt` | Format the code (rewrites files) |
 | `make fmt-check` | Check the formatting (no changes) |

@@ -65,8 +65,10 @@ release: ## Build a release binary (with Apple Intelligence on macOS)
 test: ## Run the tests
 	$(RUN) cargo test $(CARGO_FLAGS)
 
+# レシピに MAKE を直接書くと make -n でもテストスクリプトが動く。
+TEST_MAKE := $(MAKE)
 test-install: ## Check installation with a custom Cargo output directory
-	$(RUN) sh tests/make-install.sh "$(MAKE)"
+	$(RUN) sh tests/make-install.sh "$(TEST_MAKE)"
 
 # Linux CI と macOS 配布版は apple-ai を使わないため、macOS でも両構成を検査する。
 # ai/apple.rs だけが構築するエラー型などは、機能を外すと未使用になる。
