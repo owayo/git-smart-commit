@@ -15,6 +15,10 @@ pub(super) const CONVENTIONAL_TYPES: [&str; 11] = [
 
 const MISSING_PREFIX: &str = "missing-prefix";
 
+/// プロンプトがコミットメッセージを囲むよう指示しているタグ
+const COMMIT_OPEN: &str = "<commit>";
+const COMMIT_CLOSE: &str = "</commit>";
+
 /// 生成中に変わらない入力。Apple の縮約時は差分だけを差し替える。
 #[derive(Clone, Copy)]
 pub(super) struct PromptInput<'a> {
@@ -425,6 +429,9 @@ Instructions:
     /// 落とすと引用符が閉じていないメッセージがそのままコミットされる(下流の
     /// `is_truncated_subject` / `has_leftover_markup` はどちらもこれを捕まえない)。
     ///
+    /// 両端が引用符でも、`"master" branch renamed to "main"` のように別々の語を囲んで
+    /// いるだけなら剥がさない。剥がすと `master" branch renamed to "main` になる。
+    ///
     /// 引用符の種類ごとに順に処理するのは、既存の段階的な挙動
     /// (`'"feat: x"'` は外側の single だけ剥がして内側の double を残す)を保つため。
     fn strip_wrapping_quotes(message: &str) -> &str {
@@ -433,11 +440,31 @@ Instructions:
             while let Some(inner) = current
                 .strip_prefix(quote)
                 .and_then(|rest| rest.strip_suffix(quote))
+                && !Self::quotes_separate_words(inner, quote)
             {
                 current = inner;
             }
         }
         current
+    }
+
+    /// 両端の引用符が、全体ではなく先頭と末尾の別々の語を囲んでいるかを判定する
+    ///
+    /// `inner` は両端の引用符を除いた文字列。内側の引用符で区切ると、囲まれた語と地の文が
+    /// 交互に並ぶ。語はどれも引用符に接していて、地の文は前後に空白を持つときだけ該当する。
+    /// アポストロフィ(`can't and won't`)や、全体を囲んだ中にある引用
+    /// (`feat: add "dark" theme`)は、この並びにならない。
+    fn quotes_separate_words(inner: &str, quote: char) -> bool {
+        let parts: Vec<&str> = inner.split(quote).collect();
+        let is_quoted_word = |part: &&str| !part.is_empty() && part.trim() == *part;
+        let is_plain_text = |part: &&str| {
+            !part.trim().is_empty()
+                && part.starts_with(char::is_whitespace)
+                && part.ends_with(char::is_whitespace)
+        };
+        parts.len() % 2 == 1
+            && parts.iter().step_by(2).all(is_quoted_word)
+            && parts.iter().skip(1).step_by(2).any(is_plain_text)
     }
 
     /// 応答全体が属性なしの同名タグ 1 組で包まれていれば、その名前と中身を返す
@@ -452,7 +479,7 @@ Instructions:
     /// 区別できなくなる(ローカル 132 リポジトリ・8315 コミットの実測で、山括弧を含む
     /// 件名 6 件のうち 5 件は先頭がタグではない通常の件名だった。全体ラップに限れば
     /// 誤検出 0 件)。
-    fn split_full_tag_envelope(message: &str) -> Option<(&str, &str)> {
+    pub(super) fn split_full_tag_envelope(message: &str) -> Option<(&str, &str)> {
         let message = message.trim();
 
         let after_open = message.strip_prefix('<')?;
@@ -502,10 +529,14 @@ Instructions:
         // 後書きでそれを復唱することがある。最初の開始タグから最後の閉じタグまでを取ると
         // 復唱した空のタグ対が本文に混ざり、件名が `</commit> tags:` や `feat: x</commit>` に
         // なってタグの残骸として捨てられる(全ステップが同じ癖ならコミットできない)。
-        // その場合に限り、中身のある最初のタグ対を採る。件名が壊れていない取り出し結果は
+        // また、候補を 2 組のタグに分けて返す応答では、2 件のメッセージが 1 件に混ざる。
+        // これらの場合に限り、中身のある最初のタグ対を採る。ほかの取り出し結果は
         // 変えない(本文に `</commit>` という字面を含む正常な応答を守るため)。
         let subject = extracted.lines().next().unwrap_or("");
-        if (extracted.is_empty() || Self::has_leftover_markup(subject))
+        if (extracted.is_empty()
+            || Self::has_leftover_markup(subject)
+            || Self::has_second_commit_pair(message)
+            || Self::lists_commit_candidates(message))
             && let Some(body) = Self::first_nonempty_commit_body(message)
         {
             return body.trim().to_string();
@@ -513,19 +544,62 @@ Instructions:
         extracted
     }
 
+    /// 閉じた `<commit>` の後ろに、次の `<commit>` が並んでいるかを判定する
+    ///
+    /// 数えるのは、閉じタグの直後(空白は挟んでよい)か、閉じタグで終わる行より後ろの行頭に
+    /// 次の開始タグがあるときだけ。`fix: </commit> の後ろの <commit> を無視` のように、
+    /// 文中でタグの字面に触れているだけの本文は該当しない。
+    fn has_second_commit_pair(message: &str) -> bool {
+        // 閉じタグのたびに残りの全文を調べると、タグが続く応答で処理時間が二次的に増える。
+        let mut closed_on_previous_line = false;
+        for line in message.lines() {
+            if closed_on_previous_line && line.trim_start().starts_with(COMMIT_OPEN) {
+                return true;
+            }
+            for (at, _) in line.match_indices(COMMIT_CLOSE) {
+                let rest = line[at + COMMIT_CLOSE.len()..].trim_start();
+                if rest.starts_with(COMMIT_OPEN) {
+                    return true;
+                }
+                // 候補の間には空行や説明の行が入ることもある。
+                closed_on_previous_line |= rest.is_empty();
+            }
+        }
+        false
+    }
+
+    /// 標準の種別で始まるメッセージを、2 組以上のタグに分けて並べた応答かを判定する
+    ///
+    /// `<commit>feat: a</commit> or <commit>feat: b</commit>` のように、組の間に文字がある
+    /// 応答のための判定。開始タグと閉じタグが交互に並び、どの組も種別で始まるときだけ
+    /// 該当する。タグの字面に触れているだけの本文は、そのどちらかを満たさない。
+    fn lists_commit_candidates(message: &str) -> bool {
+        let mut pieces = message.split(COMMIT_OPEN);
+        let preamble = pieces.next().unwrap_or_default();
+        let candidates: Vec<&str> = pieces.collect();
+        !preamble.contains(COMMIT_CLOSE)
+            && candidates.len() >= 2
+            && candidates.iter().all(|piece| {
+                piece.split_once(COMMIT_CLOSE).is_some_and(|(body, after)| {
+                    Self::has_conventional_prefix(body.trim_start())
+                        && !after.contains(COMMIT_CLOSE)
+                })
+            })
+    }
+
     /// 中身のある最初の `<commit>` の本文を返す
     ///
     /// 開始タグごとに直後の閉じタグまでを本文とし、空なら次の開始タグへ進む。閉じタグが
     /// 無ければ末尾までを本文にする(閉じタグの書きかけは落とす)。
     fn first_nonempty_commit_body(message: &str) -> Option<&str> {
-        const OPEN: &str = "<commit>";
-        const CLOSE: &str = "</commit>";
-
         let mut from = 0;
-        while let Some(found) = message[from..].find(OPEN) {
-            let start = from + found + OPEN.len();
-            let (body, next) = match message[start..].find(CLOSE) {
-                Some(end) => (&message[start..start + end], start + end + CLOSE.len()),
+        while let Some(found) = message[from..].find(COMMIT_OPEN) {
+            let start = from + found + COMMIT_OPEN.len();
+            let (body, next) = match message[start..].find(COMMIT_CLOSE) {
+                Some(end) => (
+                    &message[start..start + end],
+                    start + end + COMMIT_CLOSE.len(),
+                ),
                 None => (
                     Self::trim_partial_close_tag(&message[start..]),
                     message.len(),
@@ -541,13 +615,10 @@ Instructions:
 
     /// 最初の開始タグから最後の閉じタグまでを本文として取り出す
     fn extract_commit_body(message: &str) -> String {
-        const OPEN: &str = "<commit>";
-        const CLOSE: &str = "</commit>";
-
-        let body = match (message.find(OPEN), message.rfind(CLOSE)) {
+        let body = match (message.find(COMMIT_OPEN), message.rfind(COMMIT_CLOSE)) {
             // 通常形。開始タグの後ろから閉じタグの手前まで
-            (Some(start), Some(end)) if start + OPEN.len() <= end => {
-                &message[start + OPEN.len()..end]
+            (Some(start), Some(end)) if start + COMMIT_OPEN.len() <= end => {
+                &message[start + COMMIT_OPEN.len()..end]
             }
             // 閉じタグが開始タグより前にある異常な並びは加工しない
             (Some(_), Some(_)) => message,
@@ -555,7 +626,9 @@ Instructions:
             // (実測: `<commit>ci: CIワークフローを追加</`)、そのままだと `</` が
             // コミットメッセージ末尾に残るため、閉じタグの断片を落としてから採用する。
             // 本文自体が途中で切れていれば is_truncated_subject が弾く
-            (Some(start), None) => Self::trim_partial_close_tag(&message[start + OPEN.len()..]),
+            (Some(start), None) => {
+                Self::trim_partial_close_tag(&message[start + COMMIT_OPEN.len()..])
+            }
             // 開始タグだけ欠けている
             (None, Some(end)) => &message[..end],
             (None, None) => message,
@@ -569,10 +642,9 @@ Instructions:
     /// 応答が閉じタグの生成途中で終わると `…追加</` `…追加</commi` のような断片が残る。
     /// 2 文字以上一致した場合だけ落とす(`<` 一文字は本文の一部でありうるため)。
     fn trim_partial_close_tag(body: &str) -> &str {
-        const CLOSE: &str = "</commit>";
         let trimmed = body.trim_end();
-        for len in (2..CLOSE.len()).rev() {
-            if trimmed.ends_with(&CLOSE[..len]) {
+        for len in (2..COMMIT_CLOSE.len()).rev() {
+            if trimmed.ends_with(&COMMIT_CLOSE[..len]) {
                 return &trimmed[..trimmed.len() - len];
             }
         }
@@ -590,12 +662,21 @@ Instructions:
     /// 任意の `語:` を数える緩い条件は、`docs(memory): … trust but verify: …` のような
     /// 正常な件名を巻き込む(実在するコミット履歴 9139 件で 5 件の誤検出)。標準 type に
     /// 絞ると同じ履歴で誤検出は 0 件だった。
+    ///
+    /// `revert: feat(api): …` は、取り消すコミットの件名を続けた Conventional Commits の
+    /// 定型で 1 件のメッセージ。種別が直後に続く先頭の `revert:` は数えない。
     pub(super) fn is_concatenated_subject(subject: &str) -> bool {
-        subject
+        let types: Vec<Option<&str>> = subject
             .split_whitespace()
-            .filter(|token| Self::is_conventional_type_token(token))
-            .count()
-            >= 2
+            .map(Self::conventional_type_of_token)
+            .collect();
+        let leading_reverts = types
+            .windows(2)
+            .take_while(|pair| {
+                pair[0].is_some_and(|name| name.eq_ignore_ascii_case("revert")) && pair[1].is_some()
+            })
+            .count();
+        types[leading_reverts..].iter().flatten().count() >= 2
     }
 
     /// 既存の件名を読むときは大文字も許容する。API に要求する表記は小文字に限定する。
@@ -605,14 +686,12 @@ Instructions:
             .any(|known| known.eq_ignore_ascii_case(name))
     }
 
-    /// 語が `type:` / `type(scope):` / `type!:` の形をした標準 type かを判定する
+    /// 語が `type:` / `type(scope):` / `type!:` の形をした標準 type なら、その名前を返す
     ///
     /// 末尾がコロンであることを要求するので、`http://…` のような文中の URL や
     /// `観点 B:` のような注釈は該当しない。
-    fn is_conventional_type_token(token: &str) -> bool {
-        let Some(head) = token.strip_suffix(':') else {
-            return false;
-        };
+    fn conventional_type_of_token(token: &str) -> Option<&str> {
+        let head = token.strip_suffix(':')?;
         let head = head.strip_suffix('!').unwrap_or(head);
         let base = match head.split_once('(') {
             Some((base, scope))
@@ -622,10 +701,10 @@ Instructions:
             {
                 base
             }
-            Some(_) => return false,
+            Some(_) => return None,
             None => head,
         };
-        Self::is_conventional_type(base)
+        Self::is_conventional_type(base).then_some(base)
     }
 
     /// 件名が既に Conventional Commits の type プレフィックスを持つかを判定する
@@ -634,7 +713,8 @@ Instructions:
         let subject = message.lines().next().unwrap_or_default();
         subject
             .find(": ")
-            .is_some_and(|colon| Self::is_conventional_type_token(&subject[..=colon]))
+            .and_then(|colon| Self::conventional_type_of_token(&subject[..=colon]))
+            .is_some()
     }
 
     /// 生成結果に Conventional Commits 形式を期待しているかを判定する
@@ -759,38 +839,87 @@ Instructions:
         // (実測で 20 件以上が該当し、含めると全部を打ち切りと誤判定する)。
         // 活用語尾「る」「し」「て」も通常の文末に現れるため対象にしない。
         const TRAILING_PARTICLES: [char; 6] = ['を', 'と', 'が', 'の', '、', '，'];
+        // 「と」「の」で終わっていても、助詞ではなく名詞の一部で、そこで完結しているもの
+        // (「変更前に確認すること」「境界値を確かめるもの」「言葉の決めごと」)。
+        // 「ごと」だけを挙げると、「キャッシュをリポジトリごと(に分ける)」を通してしまう。
+        const TRAILING_NOUNS: [&str; 4] = ["こと", "もの", "決めごと", "約束ごと"];
         if let Some(last) = subject.chars().last()
             && TRAILING_PARTICLES.contains(&last)
+            && !TRAILING_NOUNS.iter().any(|noun| subject.ends_with(noun))
         {
             return true;
         }
 
         // 英語の判定は件名全体が ASCII のときだけ行う。日本語の件名に含まれる単独の
         // 英字(例: 「... で塞ぐ (#57 案 A)」)を冠詞と読み違えるのを避けるため。
-        // 同じ理由で冠詞 "a"/"an" は語彙から外す。
         if subject.is_ascii() {
-            // 前置詞・接続詞で終わる(後続の名詞句が欠けている)
-            const TRAILING_WORDS: [&str; 14] = [
-                "to", "for", "and", "or", "with", "in", "on", "at", "of", "the", "from", "by",
-                "into", "via",
-            ];
-            if let Some(last_word) = subject.split_whitespace().next_back() {
-                let normalized = last_word
-                    .trim_matches(|c: char| !c.is_alphanumeric())
-                    .to_lowercase();
-                if TRAILING_WORDS.contains(&normalized.as_str()) {
-                    return true;
-                }
+            if Self::ends_with_dangling_word(subject) {
+                return true;
             }
 
             // 開いた括弧が閉じていない(例: scope が "feat(mise" で切れている)。
             // 全角括弧は日本語の注釈で入れ子・非対称に使われるため対象にしない。
-            if subject.matches('(').count() > subject.matches(')').count() {
+            // 引用符で囲んだ 1 文字の括弧は、括弧そのものを話題にしているので数えない
+            // (`report an unmatched "("`)。
+            let count = |paren: char| {
+                let quoted = [format!("\"{paren}\""), format!("'{paren}'")];
+                let quoted: usize = quoted.iter().map(|q| subject.matches(q).count()).sum();
+                subject.matches(paren).count() - quoted
+            };
+            if count('(') > count(')') {
                 return true;
             }
         }
 
         false
+    }
+
+    /// 英語の件名が前置詞・接続詞・冠詞で終わり、後続の名詞句が欠けているかを判定する
+    ///
+    /// 同じ綴りで終わっていても完結している形は除く。誤検出は全ステップで同じ判定が続くと
+    /// コミットできなくなるため、完結が明らかなものだけを挙げている。
+    /// - `support GROUP BY`: すべて大文字の語は、キーワードや略語の名前
+    /// - `change the label to "Powered by"`: 引用符で閉じた語句は、それ自体が話題
+    /// - `keep users logged in`: `in` までで 1 つの動詞になる句動詞
+    ///
+    /// コロンで終わるものは除かない。CLI が認証切れの案内を応答として返し、
+    /// `... Please visit the URL to log in:` がそのまま件名になった実例がある。
+    fn ends_with_dangling_word(subject: &str) -> bool {
+        // 冠詞 "a"/"an" は、末尾の英字 1 文字(案 A など)と区別できないため語彙から外す
+        const TRAILING_WORDS: [&str; 14] = [
+            "to", "for", "and", "or", "with", "in", "on", "at", "of", "the", "from", "by", "into",
+            "via",
+        ];
+        const VERBS_COMPLETED_BY_IN: [&str; 9] = [
+            "sign", "signed", "signing", "log", "logged", "logging", "opt", "opted", "opting",
+        ];
+        fn bare(word: &str) -> &str {
+            word.trim_matches(|c: char| !c.is_alphanumeric())
+        }
+
+        let mut words = subject.split_whitespace().rev();
+        let Some(last) = words.next() else {
+            return false;
+        };
+        let word = bare(last).to_lowercase();
+        if !TRAILING_WORDS.contains(&word.as_str()) {
+            return false;
+        }
+
+        let is_keyword = !last.chars().any(|c| c.is_ascii_lowercase());
+        // 直前の同じ引用符が語の先頭にあれば、末尾の引用符はそれを閉じている。
+        // `add support for"` のように、開く側が無いものは該当しない
+        let is_quoted = ['"', '\'', '`'].into_iter().any(|quote| {
+            subject
+                .strip_suffix(quote)
+                .and_then(|rest| rest.rsplit_once(quote))
+                .is_some_and(|(before, _)| before.ends_with([' ', '(']))
+        });
+        let is_phrasal_verb = word == "in"
+            && words.next().is_some_and(|previous| {
+                VERBS_COMPLETED_BY_IN.contains(&bare(previous).to_lowercase().as_str())
+            });
+        subject.ends_with(':') || !(is_keyword || is_quoted || is_phrasal_verb)
     }
 
     /// コミットに使えない件名の欠陥を判定し、その種別を返す
@@ -871,5 +1000,20 @@ Instructions:
         result.push_str("\n\n");
         result.push_str(&lines[1..].join("\n"));
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::AiService;
+
+    #[test]
+    fn repeated_closing_tags_need_a_new_opening_tag() {
+        let mut response = String::from("<commit>fix: 入力を検証\n\n");
+        response.push_str(&"</commit>  \r\n".repeat(8_000));
+        response.push_str("次の例は文中の <commit> を含むだけ\n");
+        assert!(!AiService::has_second_commit_pair(&response));
+        response.push_str("  <commit>fix: 空欄を拒否</commit>");
+        assert!(AiService::has_second_commit_pair(&response));
     }
 }

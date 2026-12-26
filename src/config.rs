@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::PathBuf;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -92,8 +93,7 @@ impl Default for ModelsConfig {
 /// 設定では素の文字列(プロバイダー名のみ)とテーブルの両方を受理する(後方互換)。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ProviderStep {
-    /// 引数規約を決めるプロバイダー種別。"codex"/"antigravity"/"claude"/"opencode"/
-    /// "apple-intelligence"、および後方互換エイリアス "gemini"/"agy" を受理する。
+    /// 呼び出し方を決めるプロバイダー種別。受理する名前は `AiProvider::VALID_NAMES` を参照。
     pub provider: String,
     /// このステップで使うモデル名。None/空なら [models] のプロバイダー別設定を使用。
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -102,7 +102,7 @@ pub struct ProviderStep {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
     /// 実行バイナリと固定引数。先頭=バイナリ(ラッパースクリプトのパス可)、以降=常に渡す追加引数。
-    /// None なら provider 既定バイナリ(codex/agy/claude/opencode)を使う。
+    /// None なら provider 既定バイナリ(codex/agy/claude/opencode/grok)を使う。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub command: Option<Vec<String>>,
     /// 起動時に `Command::env()` で明示的に上書きする環境変数(CODEX_HOME 等)。
@@ -125,7 +125,8 @@ pub struct ProviderStep {
     /// 例: Antigravity は同じ profile に対して `group_label = "Gemini"` と
     /// `"Claude&GPT"` の 2 行を返し、両者は独立した週次プールなので、Gemini 側が
     /// 100% でも GPT-OSS 側は使える。これを指定しないと同一 profile の複数行を
-    /// 区別できず、片方の枯渇でもう片方まで chain から外れてしまう。
+    /// 区別できず、残量が最も多い系統で判定するため、使い切った系統のステップも
+    /// chain に残る。
     /// `ai_usage_profile` と同じ理由で cooldown_key には含めない。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ai_usage_group: Option<String>,
@@ -456,7 +457,7 @@ impl PartialConfig {
         let defaults = Config::default();
         Config {
             providers: self.providers.unwrap_or(defaults.providers),
-            language: self.language.unwrap_or(defaults.language),
+            language: specified_language(self.language).unwrap_or(defaults.language),
             models: ModelsConfig {
                 // 旧 `gemini` キーは `antigravity` 未指定時のみ昇格して採用する。
                 antigravity: self
@@ -503,7 +504,7 @@ impl PartialConfig {
         {
             config.providers = providers;
         }
-        if let Some(language) = self.language {
+        if let Some(language) = specified_language(self.language) {
             config.language = language;
         }
         // 旧 `gemini` キーは `antigravity` 未指定時のみ昇格して採用する。
@@ -630,7 +631,8 @@ pub struct DevLogConfig {
     /// ログ出力を有効化する(既定: false)
     #[serde(default)]
     pub enabled: bool,
-    /// 出力先ディレクトリ(既定: `~/.config/git-sc/logs`)
+    /// 出力先ディレクトリ(既定: `~/.config/git-sc/logs`)。
+    /// 相対パスは `~/.config/git-sc` を基準にする。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dir: Option<String>,
     /// 記録の詳細度(既定: `metadata`)
@@ -793,6 +795,14 @@ fn default_language() -> String {
     "Japanese".to_string()
 }
 
+/// 指定された言語を返す。空の値は未指定と同じ `None` にする
+///
+/// 言語はプロンプトの指示文にそのまま差し込むため、空だと `Write the message in .` の
+/// ように文が途切れ、どの言語で返るかが AI 任せになる。
+pub fn specified_language(language: Option<String>) -> Option<String> {
+    language.filter(|language| !language.trim().is_empty())
+}
+
 /// デフォルトの Codex 推論深度
 fn default_codex_reasoning_effort() -> String {
     "low".to_string()
@@ -847,10 +857,37 @@ impl Config {
     /// プロジェクト設定ファイルのパスを取得（Git root の .git-sc）
     pub fn project_config_path() -> Result<Option<PathBuf>, AppError> {
         // 除外設定と同じルート解決を使い、パス名の空白・改行も維持する。
-        Ok(GitService::new()
-            .get_git_root()
-            .map(|root| root.join(".git-sc"))
-            .filter(|path| path.exists()))
+        let git = GitService::new();
+        let Some(root) = git.get_git_root() else {
+            return Ok(None);
+        };
+        let path = root.join(".git-sc");
+        if !Self::config_file_exists(&path)? {
+            return Ok(None);
+        }
+        // 設定の読み込みは App::run より先。壊れたリポジトリを飛び越えて
+        // 親の設定にある残量確認コマンドなどを実行しない。
+        git.verify_repository()?;
+        Ok(Some(path))
+    }
+
+    /// 設定ファイルが置かれているかを確かめる
+    ///
+    /// `Path::exists()` は、リンク切れや権限不足で確かめられないときも「無い」と答える。
+    /// 設定があるのに既定値で動くと、使うつもりのない AI へ差分を渡しかねないので、
+    /// 無いと言い切れるときだけ `false` を返す。
+    fn config_file_exists(path: &Path) -> Result<bool, AppError> {
+        match fs::symlink_metadata(path) {
+            Ok(_) => Ok(true),
+            Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+                Ok(false)
+            }
+            Err(e) => Err(Self::unreadable_config(path, &e)),
+        }
+    }
+
+    fn unreadable_config(path: &Path, error: &std::io::Error) -> AppError {
+        AppError::ConfigError(format!("{} を読み込めません: {error}", path.display()))
     }
 
     /// 設定値を含む可能性がある診断本文を使わず、エラーの位置だけを返す。
@@ -873,12 +910,11 @@ impl Config {
     fn load_global_partial() -> Result<Option<PartialConfig>, AppError> {
         let path = Self::global_config_path()?;
 
-        if !path.exists() {
+        if !Self::config_file_exists(&path)? {
             return Ok(None);
         }
 
-        let content = fs::read_to_string(&path)
-            .map_err(|e| AppError::ConfigError(format!("Failed to read global config: {}", e)))?;
+        let content = fs::read_to_string(&path).map_err(|e| Self::unreadable_config(&path, &e))?;
 
         match toml::from_str::<PartialConfig>(&content) {
             Ok(mut config) => {
@@ -961,8 +997,7 @@ impl Config {
             None => return Ok(None),
         };
 
-        let content = fs::read_to_string(&path)
-            .map_err(|e| AppError::ConfigError(format!("Failed to read project config: {}", e)))?;
+        let content = fs::read_to_string(&path).map_err(|e| Self::unreadable_config(&path, &e))?;
 
         match toml::from_str::<PartialConfig>(&content) {
             Ok(config) if config.api_keys.is_some() || config.api_keys_file.is_some() => {
@@ -998,14 +1033,15 @@ impl Config {
             project_partial.merge_into(&mut config);
         }
 
-        // 3. 各ステップの env キーを検証し、env 値と command バイナリの `~` を展開する。
+        // 3. 各ステップの env キーを検証し、パスを書く設定の `~` を展開する。
         config.finalize_steps()?;
 
         Ok(config)
     }
 
-    /// 読み込み後の正規化。各ステップの env キーを検証し、env 値と command の
-    /// 先頭バイナリの `~` を展開する。env キーが不正な場合はエラーにする
+    /// 読み込み後の正規化。各ステップの env キーを検証し、env 値と、起動する
+    /// 実行ファイル(command の先頭とプレフィックススクリプト)の `~` を展開する。
+    /// env キーが不正な場合はエラーにする
     /// (沈黙してアカウント切替が効かず別アカウントで動く事故を防ぐ)。
     fn finalize_steps(&mut self) -> Result<(), AppError> {
         for (i, step) in self.providers.iter_mut().enumerate() {
@@ -1026,6 +1062,10 @@ impl Config {
             && let Some(first) = usage.command.first_mut()
         {
             *first = shellexpand::tilde(first).to_string();
+        }
+
+        for prefix_script in &mut self.prefix_scripts {
+            prefix_script.script = shellexpand::tilde(&prefix_script.script).to_string();
         }
         Ok(())
     }
@@ -1085,6 +1125,41 @@ impl Config {
 # キーは [api_keys] または OPENAI_API_KEY / ANTHROPIC_API_KEY 環境変数に設定する。
 {providers}
 
+# --- 高度な設定: フォールバックチェーン (provider + model + env/command) ---
+# providers の各要素は文字列の代わりにテーブルでも書ける。provider に加えて
+# model(このステップのモデル)、command(実行バイナリ/ラッパー差し替え)、
+# env(CODEX_HOME 等の環境変数)を指定できる。同じプロバイダを別モデル・別アカウントで
+# 複数回並べると、それぞれ独立にフォールバック & クールダウンされる。
+#
+# 下の 2 つの例は、上の providers の行と置き換えて使う(両方を残すと、キーの重複で
+# 設定ファイル全体が無効になる)。[models] などのテーブルより下に移すと無視される。
+# providers = [
+#   {{ provider = "codex", model = "{codex_model}", env = {{ CODEX_HOME = "~/.codex" }} }},
+#   {{ provider = "codex", model = "{codex_model}", env = {{ CODEX_HOME = "~/.codex-work" }} }},
+#   {{ provider = "antigravity", model = "{antigravity_model}" }},
+#   {{ provider = "antigravity", model = "<agy models で確認した別のモデル>" }},
+#   "claude",
+# ]
+# アカウント切替は env での CODEX_HOME / CLAUDE_CONFIG_DIR 明示を推奨。git-sc が
+# 起動時に明示上書きするため、親シェルのアカウント設定に引きずられない。
+# ラッパースクリプトを使う場合は command でも可:
+#   {{ provider = "codex", command = ["~/path/to/codex-wrapper.sh"] }}
+#
+# アカウントの残量で選ぶ場合の例(このファイルの下にある [ai_usage] と組み合わせる):
+# providers = [
+#   {{ provider = "codex", ai_usage_profile = "Work",
+#      env = {{ CODEX_HOME = "~/.codex" }} }},
+#   {{ provider = "codex", ai_usage_profile = "Home",
+#      env = {{ CODEX_HOME = "~/.codex-home" }} }},
+#   {{ provider = "claude", ai_usage_profile = "Work",
+#      env = {{ CLAUDE_CONFIG_DIR = "~/.claude" }} }},
+#   {{ provider = "antigravity", model = "<agy models で確認した別のモデル>",
+#      ai_usage_group = "Claude&GPT" }},   # Gemini 系が枯れてもこの系統は使える
+#   {{ provider = "antigravity", model = "{antigravity_model}",
+#      ai_usage_group = "Gemini" }},
+#   "opencode",  # profile 未指定は auto-select (最も残量が多い account を採用)
+# ]
+
 # API キーを dotenv 形式のファイルから読み込む場合
 # api_keys_file = "~/.local/share/git-sc/.env"
 
@@ -1115,7 +1190,7 @@ openai_api_effort = ""
 claude_api_effort = ""
 
 # 各プロバイダーのモデル設定
-# Antigravity CLI (`agy`) は `--model` に対応。`agy models` の表示名をそのまま指定する
+# Antigravity CLI (`agy`) は `--model` に対応。`agy models` が返すモデル名か表示名を指定する
 # (空文字列なら agy 既定モデルに委ねる)。旧 `gemini = "..."` キーは後方互換で
 # antigravity に昇格して扱われる。
 # Grok CLI は既定でモデルを選ぶ。特定のモデルを使う場合だけ ID を指定する。
@@ -1142,23 +1217,6 @@ claude_api = "{claude_api_model}"
 # url_pattern = "github\\.com[:/]myorg/"
 # prefix_type = "conventional"
 
-# --- 高度な設定: フォールバックチェーン (provider + model + env/command) ---
-# providers の各要素は文字列の代わりにテーブルでも書ける。provider に加えて
-# model(このステップのモデル)、command(実行バイナリ/ラッパー差し替え)、
-# env(CODEX_HOME 等の環境変数)を指定できる。同じプロバイダを別モデル・別アカウントで
-# 複数回並べると、それぞれ独立にフォールバック & クールダウンされる。
-# providers = [
-#   {{ provider = "codex", model = "{codex_model}", env = {{ CODEX_HOME = "~/.codex" }} }},
-#   {{ provider = "codex", model = "{codex_model}", env = {{ CODEX_HOME = "~/.codex-work" }} }},
-#   {{ provider = "antigravity", model = "{antigravity_model}" }},
-#   {{ provider = "antigravity", model = "<agy models で確認した別のモデル>" }},
-#   "claude",
-# ]
-# アカウント切替は env での CODEX_HOME / CLAUDE_CONFIG_DIR 明示を推奨。git-sc が
-# 起動時に明示上書きするため、親シェルのアカウント設定に引きずられない。
-# ラッパースクリプトを使う場合は command でも可:
-#   {{ provider = "codex", command = ["~/path/to/codex-wrapper.sh"] }}
-
 # --- ai-usage 連携 (5h / weekly 残量からエージェントを自動判定) ---
 # `ai-usage --json` (https://github.com/owayo/ai-usage) を起動時に 1 回だけ叩き、
 # 5 時間枠 / 週次の使用率が閾値(threshold_percent, 既定 95)以上のプロバイダーを
@@ -1170,8 +1228,9 @@ claude_api = "{claude_api_model}"
 #
 # 1 アカウントの残量がモデル系統ごとに別プールになっている provider (Antigravity は
 # `group_label = "Gemini"` と `"Claude&GPT"` の 2 行が返り、別々の週次枠) では
-# `ai_usage_group` でどの系統を見るか指定する。指定しないと片方の枯渇でもう片方の
-# step まで chain から外れる。大文字小文字は区別しない。
+# `ai_usage_group` でどの系統を見るか指定する。指定しないと残量が最も多い系統で
+# 判定するため、使い切った系統の step も chain に残る。大文字小文字は区別しない。
+# これらを指定した providers の例は、このファイルの先頭にある。
 #
 # [ai_usage]
 # enabled = true                          # false または省略で連携無効
@@ -1179,20 +1238,6 @@ claude_api = "{claude_api_model}"
 # threshold_percent = 95                  # この使用率以上の step は chain から除外
 # window = "nearest"                      # weekly | five_hour | nearest (既定 nearest = 高い方を採用)
 # timeout_seconds = 10                    # ai-usage 実行のタイムアウト(秒)
-#
-# providers = [
-#   {{ provider = "codex", ai_usage_profile = "Work",
-#      env = {{ CODEX_HOME = "~/.codex" }} }},
-#   {{ provider = "codex", ai_usage_profile = "Home",
-#      env = {{ CODEX_HOME = "~/.codex-home" }} }},
-#   {{ provider = "claude", ai_usage_profile = "Work",
-#      env = {{ CLAUDE_CONFIG_DIR = "~/.claude" }} }},
-#   {{ provider = "antigravity", model = "<agy models で確認した別のモデル>",
-#      ai_usage_group = "Claude&GPT" }},   # Gemini 系が枯れてもこの系統は使える
-#   {{ provider = "antigravity", model = "{antigravity_model}",
-#      ai_usage_group = "Gemini" }},
-#   "opencode",  # profile 未指定は auto-select (最も残量が多い account を採用)
-# ]
 
 # --- API キー (グローバル設定専用) ---
 # 空欄のキーは、対応する環境変数から読み込む。
@@ -1217,7 +1262,7 @@ claude_api = "{claude_api_model}"
 #                           #   full:     送ったプロンプトをそのまま保存 (差分がログに残る)
 # retention_days = 14       # これより古いログは削除する
 # max_total_mb = 500        # 合計がこれを超えたら古い順に削除する
-# dir = "~/.config/git-sc/logs"  # 出力先を変える場合のみ
+# dir = "~/.config/git-sc/logs"  # 出力先を変える場合のみ。相対パスは ~/.config/git-sc 基準
 "#
         )
     }
@@ -3523,6 +3568,102 @@ providers = [
         );
         // 引数側はパスとは限らないので触らない
         assert_eq!(command[1], "--json");
+    }
+
+    /// `prefix_scripts[].script` の `~` も、ほかのパスの設定と同じ規則で展開する。
+    #[test]
+    fn test_finalize_steps_expands_tilde_in_prefix_script() {
+        let script = |path: &str| PrefixScriptConfig {
+            url_pattern: ".*".to_string(),
+            script: path.to_string(),
+        };
+        let mut config = Config {
+            prefix_scripts: vec![script("~/bin/prefix.sh"), script("scripts/prefix.sh")],
+            ..Config::default()
+        };
+        config.finalize_steps().unwrap();
+
+        let expanded = &config.prefix_scripts[0].script;
+        assert!(
+            std::path::Path::new(expanded).is_absolute() && !expanded.contains('~'),
+            "~ は絶対パスに展開されるべき: {expanded}"
+        );
+        // 相対パスはリポジトリの最上位を基準に解決するので、ここでは変えない
+        assert_eq!(config.prefix_scripts[1].script, "scripts/prefix.sh");
+    }
+
+    /// 空の `language` は未指定として扱う。そのまま使うと、プロンプトの指示文が
+    /// `Write the description in  on one line` のように途切れる。
+    #[test]
+    fn test_blank_language_is_treated_as_unspecified() {
+        for blank in ["", "   "] {
+            let parse =
+                || toml::from_str::<PartialConfig>(&format!("language = {blank:?}")).unwrap();
+            assert_eq!(parse().into_config().language, default_language());
+
+            let mut config = Config {
+                language: "English".to_string(),
+                ..Config::default()
+            };
+            parse().merge_into(&mut config);
+            assert_eq!(config.language, "English");
+        }
+    }
+
+    /// テンプレートの `providers` の例を、説明どおりに有効にした内容を返す
+    ///
+    /// 元からある `providers` の行を消し、`index` 番目の例の行頭の `# ` を外す。
+    fn template_with_providers_example(index: usize) -> String {
+        let template = Config::default_config_content();
+        let mut lines = Vec::new();
+        let mut examples = 0;
+        let mut enabled = false;
+        for line in template.lines() {
+            if line.starts_with("providers = ") {
+                continue;
+            }
+            if line == "# providers = [" {
+                enabled = examples == index;
+                examples += 1;
+            }
+            lines.push(match line.strip_prefix("# ") {
+                Some(uncommented) if enabled => uncommented,
+                _ => line,
+            });
+            if line == "# ]" {
+                enabled = false;
+            }
+        }
+        assert!(
+            index < examples,
+            "providers の例が {examples} 個しか見つからない"
+        );
+        lines.join("\n")
+    }
+
+    /// テンプレートの `providers` の例は、`#` を外した場所でそのまま効く。
+    ///
+    /// `[models]` や `[ai_usage]` より下に書くと `models.providers` などとして読まれ、
+    /// 警告も出ないまま既定のチェーンで動く。
+    #[test]
+    fn test_default_config_content_providers_examples_take_effect() {
+        for index in 0..2 {
+            let content = template_with_providers_example(index);
+            let partial: PartialConfig = toml::from_str(&content).unwrap();
+            let providers = partial
+                .providers
+                .unwrap_or_else(|| panic!("例 {index} がトップレベルの providers になっていない"));
+
+            assert!(providers.len() >= 5, "例 {index}: {providers:?}");
+            assert_eq!(providers[0].provider, "codex", "例 {index}");
+            assert!(
+                providers[0].env.contains_key("CODEX_HOME"),
+                "例 {index}: {providers:?}"
+            );
+            // 例を有効にしても、ほかの設定は読めたままになっている
+            assert_eq!(partial.language.as_deref(), Some("Japanese"));
+            assert!(partial.models.codex.is_some());
+        }
     }
 
     #[test]

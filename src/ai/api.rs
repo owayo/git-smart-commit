@@ -429,13 +429,88 @@ mod tests {
         );
     }
 
+    /// 設定に書ける最大のタイムアウトでも、期限の計算で異常終了しない
+    #[test]
+    fn largest_timeout_setting_does_not_panic() {
+        let service = crate::ai::AiService::from_config(&crate::config::Config {
+            provider_timeout_seconds: u64::MAX,
+            ..Default::default()
+        });
+        // 閉じたポートへ送り、接続の失敗が普通のエラーとして返ることを確かめる
+        let closed = TcpListener::bind(("127.0.0.1", 0))
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let agent = ApiProvider::http_agent(Duration::from_secs(service.timeout_seconds), None);
+        let error = ApiProvider::Claude
+            .send_request(&agent, &format!("http://{closed}/"), "mock-key", &json!({}))
+            .unwrap_err();
+        assert_eq!(error.to_string(), "Claude API HTTP request failed");
+    }
+
+    /// 応答が返らない接続は、設定した時間で打ち切る
+    #[test]
+    fn unanswered_request_times_out() {
+        // 接続は OS が受け付けるが、誰も応答を書かない
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let endpoint = format!("http://{}/", listener.local_addr().unwrap());
+        let agent = ApiProvider::http_agent(Duration::from_millis(100), None);
+        let error = ApiProvider::Claude
+            .send_request(&agent, &endpoint, "mock-key", &json!({}))
+            .unwrap_err();
+        assert_eq!(error.to_string(), "Claude API request timed out");
+    }
+
+    /// 成功の状態コードでも、決まった形でない本文はメッセージとして採用しない
     #[rstest::rstest]
-    #[case("302 Found", "302")]
-    #[case("401 Unauthorized", "401")]
-    #[case("429 Too Many Requests", "429")]
+    #[case(ApiProvider::Claude, "<html>proxy login</html>", "invalid JSON")]
+    #[case(ApiProvider::Claude, r#"{"type":"error"}"#, "an invalid response")]
+    #[case(
+        ApiProvider::Claude,
+        r#"{"type":"message","stop_reason":"end_turn","content":[{"type":"text"}]}"#,
+        "an invalid response"
+    )]
+    #[case(ApiProvider::OpenAi, r#"{"output":[]}"#, "an invalid response")]
+    #[case(
+        ApiProvider::OpenAi,
+        r#"{"status":"completed"}"#,
+        "an invalid response"
+    )]
+    fn unexpected_success_bodies_are_rejected(
+        #[case] provider: ApiProvider,
+        #[case] body: &str,
+        #[case] reason: &str,
+    ) {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let endpoint = format!("http://{}/", listener.local_addr().unwrap());
+        let error = thread::scope(|scope| {
+            let server = scope.spawn(|| mock_response(listener, "200 OK", "", body));
+            let agent = ApiProvider::http_agent(Duration::from_secs(5), None);
+            let result = provider.send_request(&agent, &endpoint, "mock-key", &json!({}));
+            server.join().unwrap();
+            result.unwrap_err()
+        });
+        assert_eq!(
+            error.to_string(),
+            format!("{} returned {reason}", provider.name())
+        );
+    }
+
+    #[rstest::rstest]
+    // 送った内容が原因の失敗。次の差分なら通るので、クールダウンに入れない
+    #[case("400 Bad Request", "400", false)]
+    #[case("413 Content Too Large", "413", false)]
+    #[case("422 Unprocessable Content", "422", false)]
+    // 認証・利用量・接続先が原因の失敗
+    #[case("302 Found", "302", true)]
+    #[case("401 Unauthorized", "401", true)]
+    #[case("404 Not Found", "404", true)]
+    #[case("429 Too Many Requests", "429", true)]
+    #[case("500 Internal Server Error", "500", true)]
     fn api_errors_return_status_without_echoing_the_response(
         #[case] status_line: &str,
         #[case] status_code: &str,
+        #[case] cools_down: bool,
     ) {
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let endpoint = format!("http://{}/v1/messages", listener.local_addr().unwrap());
@@ -457,6 +532,10 @@ mod tests {
         assert_eq!(
             err.to_string(),
             format!("Claude API returned HTTP {status_code}")
+        );
+        assert_eq!(
+            crate::ai::AiService::should_record_failure(&err),
+            cools_down
         );
     }
 

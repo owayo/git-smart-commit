@@ -79,7 +79,8 @@ impl ConventionalOutput {
             || fields.scope.chars().any(char::is_control)
             || scope.contains(['(', ')', ':', '!', '<', '>'])
             || !valid_line(&fields.description)
-            || AiService::has_conventional_prefix(description)
+            // `revert: feat: …` は取り消すコミットの件名を続けた定型なので、二重の種別ではない
+            || (fields.kind != "revert" && AiService::has_conventional_prefix(description))
             || AiService::message_format_violation(description, false).is_some()
         {
             return Err(invalid());
@@ -119,10 +120,17 @@ impl ConventionalOutput {
     }
 }
 
+/// 項目に書ける 1 行かを判定する。
+///
+/// 項目ごと囲んだタグだけを拒否する。`<Button> に aria-label を追加` のように、
+/// 変更した要素の名前から始まる・要素の名前で終わる行は正常な内容。
 fn valid_line(text: &str) -> bool {
-    !text.trim().is_empty()
+    let text = text.trim();
+    !text.is_empty()
         && !text.chars().any(char::is_control)
-        && !AiService::has_leftover_markup(text.trim())
+        && AiService::split_full_tag_envelope(text).is_none()
+        && !text.starts_with("<commit")
+        && !text.ends_with("</commit>")
 }
 
 #[cfg(test)]
@@ -191,6 +199,34 @@ mod tests {
         );
     }
 
+    /// タグ名で始まる説明は正常な内容。JSON の項目には囲みの残りが混ざらないので、
+    /// タグだけの応答を見分けるための判定をそのまま当てはめない。
+    #[test]
+    fn accepts_text_that_starts_with_an_element_name() {
+        let mut reply = fields();
+        reply["description"] = json!("<Button> に aria-label を追加");
+        reply["body"] = json!(["<details> の開閉状態を保持", "閉じ忘れた </div> を追加"]);
+        assert_eq!(
+            WITH_BODY.parse(&reply.to_string()).unwrap().message,
+            "feat: <Button> に aria-label を追加\n\n\
+             - <details> の開閉状態を保持\n- 閉じ忘れた </div> を追加"
+        );
+    }
+
+    /// 取り消すコミットの件名をそのまま説明に書くのは、Conventional Commits の定型。
+    #[test]
+    fn revert_description_may_be_the_subject_of_the_reverted_commit() {
+        let mut reply = fields();
+        reply["type"] = json!("revert");
+        reply["description"] = json!("feat(api): ログインを追加");
+        let message = SUBJECT.parse(&reply.to_string()).unwrap().message;
+        assert_eq!(message, "revert: feat(api): ログインを追加");
+        assert_eq!(
+            AiService::subject_defect(&message, Some("conventional")),
+            None
+        );
+    }
+
     #[test]
     fn rejects_invalid_fields_without_echoing_the_raw_output_or_cooling_down() {
         for (key, value) in [
@@ -204,6 +240,9 @@ mod tests {
             ("description", json!("fix: 二重の種別")),
             ("description", json!("error: invalid")),
             ("description", json!("<commit>wrapped</commit>")),
+            ("description", json!("<commit>unclosed")),
+            ("description", json!("unopened</commit>")),
+            ("description", json!("<b>wrapped</b>")),
             ("description", json!("x\u{0}y")),
             ("body", json!(["unexpected"])),
             ("extra", json!("unexpected")),

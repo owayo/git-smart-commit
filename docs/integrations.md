@@ -14,7 +14,7 @@ When git-sc is used with [claw-hooks](https://github.com/owayo/claw-hooks), it a
 git-sc -a -y -q
 ```
 
-When the environment variable is set, the prompt includes an `<agent-context>` block that guides the AI to prioritize the developer's intent. This applies to standard commit generation as well as `--amend`, `--reword`, `--squash`, and `--generate-for`.
+When the environment variable is set, the prompt includes its text in an `<agent-context>` block. The AI is told to use it only for the reasons behind the changes visible in the diff and for how to word them, not as evidence that something was implemented. This applies to standard commit generation as well as `--amend`, `--reword`, `--squash`, and `--generate-for`.
 
 ## VS Code Extension
 

@@ -11,6 +11,11 @@ use crate::error::AppError;
 /// 差分の最大文字数
 const MAX_DIFF_CHARS: usize = 10000;
 
+/// 上限を超えた差分の先頭に付ける、全ファイルの一覧の見出し。
+///
+/// 見出しで始まる差分は「一覧」「省略の通知」「本文の抜粋」が空行で区切られて並ぶ。
+pub(crate) const CHANGE_OVERVIEW_HEADER: &str = "[Complete change overview]\n";
+
 /// 除外対象はパスだけを残し、本文を渡していないことを AI に知らせる。
 const IGNORED_CONTENT_NOTICE: &str = "[content omitted by .git-sc-ignore]";
 
@@ -899,7 +904,7 @@ impl GitService {
             allocations[*index] = (*size).min(share);
             remaining -= allocations[*index];
         }
-        let mut overview = String::from("[Complete change overview]\n");
+        let mut overview = String::from(CHANGE_OVERVIEW_HEADER);
         let mut bodies = Vec::new();
         let mut omitted = 0usize;
         for (excerpt, allocation) in excerpts.iter().zip(allocations) {
@@ -1097,21 +1102,90 @@ impl GitService {
     // ============================================================
 
     /// Gitリポジトリ内にいるか確認
+    ///
+    /// リポジトリの外なら `NotGitRepository` を返し、呼び出し側は何も表示せず正常終了する。
+    /// リポジトリはあるのに git が開けない場合(所有者が違う、`.git/config` が壊れているなど)は
+    /// `GitError` で理由を返す。同じ扱いにすると、何もコミットしていないのに成功に見える。
     pub fn verify_repository(&self) -> Result<(), AppError> {
         // `.git` という通常ファイルやディレクトリがあるだけではリポジトリとは限らないため、
         // Git 自身に作業ツリー内かどうかを判定させる。
         let output = Command::new("git")
-            .args(["rev-parse", "--is-inside-work-tree"])
+            .args(["rev-parse", "--is-inside-work-tree", "--show-prefix"])
+            // どの失敗でも終了コードは 128 で、理由は文言でしか見分けられない。
+            // 利用者のロケールで翻訳されないよう、英語に固定する。
+            .env("LC_ALL", "C")
             .current_dir(&self.repo_path)
             .output()
             .map_err(|e| AppError::GitError(e.to_string()))?;
 
-        let is_work_tree = String::from_utf8_lossy(&output.stdout).trim() == "true";
-        if output.status.success() && is_work_tree {
-            Ok(())
-        } else {
-            Err(AppError::NotGitRepository)
+        if output.status.success() {
+            // bare リポジトリと `.git` の中では、成功して `false` を返す。
+            let Some(prefix) = output.stdout.strip_prefix(b"true\n") else {
+                return Err(AppError::NotGitRepository);
+            };
+            // 内側の HEAD が壊れていると、git は探索を続けて外側のリポジトリを開く。
+            // 自動探索で飛ばした階層だけを調べ、明示された GIT_DIR は優先する。
+            if std::env::var_os("GIT_DIR").is_some() {
+                return Ok(());
+            }
+            let depth = prefix.iter().filter(|&&byte| byte == b'/').count();
+            return self.check_git_dirs(depth);
         }
+
+        // 「(or any」まで見る。後ろにパスが続く `not a git repository: <パス>` は、リポジトリを
+        // 指すもの(`GIT_DIR` や worktree の `.git`)はあるのに、参照先が無いときの文言。
+        // 2.17 より前の Git は `Not` と大文字で始める。
+        let stderr = String::from_utf8_lossy(&output.stderr).to_ascii_lowercase();
+        let outside_repository = stderr.lines().any(|line| {
+            line.starts_with("fatal: not a git repository (or any")
+                || line.starts_with("fatal: invalid gitfile format")
+        });
+        if !outside_repository {
+            return Err(Self::git_failure(&output));
+        }
+        // `.git/HEAD` が空(電源断など)か読めないときも、git は同じ文言を返す
+        self.check_git_dirs(usize::MAX)?;
+        Err(AppError::NotGitRepository)
+    }
+
+    fn check_git_dirs(&self, depth: usize) -> Result<(), AppError> {
+        if let Some(git_dir) = self.broken_git_dir(depth) {
+            return Err(AppError::GitError(format!(
+                "{} はありますが、リポジトリとして開けません。HEAD などのファイルが壊れていないか、読み取る権限があるかを確認してください",
+                git_dir.display()
+            )));
+        }
+        Ok(())
+    }
+
+    /// カレントディレクトリか親にある、リポジトリの形をしているのに開けない `.git` を探す
+    ///
+    /// 空のディレクトリのように、リポジトリの部品が 1 つも無い `.git` は該当しない。
+    /// git は `GIT_CEILING_DIRECTORIES` やファイルシステムの境界で探すのをやめるため、
+    /// その先にある正常なリポジトリは、直接開けることを確かめて除く。
+    fn broken_git_dir(&self, depth: usize) -> Option<PathBuf> {
+        std::path::absolute(&self.repo_path)
+            .ok()?
+            .ancestors()
+            .take(depth)
+            .map(|dir| dir.join(".git"))
+            .filter(|git_dir| git_dir.is_dir())
+            .find(|git_dir| {
+                let has_repository_files = ["HEAD", "objects", "refs"].iter().any(|name| {
+                    // 中を見る権限が無いときも、部品はあるものとして扱う
+                    !matches!(
+                        git_dir.join(name).symlink_metadata(),
+                        Err(e) if e.kind() == ErrorKind::NotFound
+                    )
+                });
+                has_repository_files
+                    && !Command::new("git")
+                        .arg("--git-dir")
+                        .arg(git_dir)
+                        .args(["rev-parse", "--git-dir"])
+                        .output()
+                        .is_ok_and(|output| output.status.success())
+            })
     }
 
     /// ステージ済み差分を取得し、バイナリ・lock ファイル・除外対象の本文を省略する。
@@ -1150,6 +1224,8 @@ impl GitService {
         let output = self.run_git_raw(&[
             "log",
             "--no-show-signature",
+            // `i18n.logOutputEncoding` が UTF-8 以外だと、件名が変換されて文字化けする。
+            "--encoding=UTF-8",
             "--format=%s",
             "-n",
             &count.to_string(),
@@ -1237,10 +1313,232 @@ impl GitService {
         }
     }
 
+    /// 利用者が `i18n.commitEncoding` に設定した、UTF-8 以外の文字コード
+    fn legacy_commit_encoding(&self) -> Option<String> {
+        self.try_run_git(&["config", "--get", "i18n.commitEncoding"])
+            .filter(|name| !matches!(name.to_ascii_lowercase().as_str(), "utf-8" | "utf8"))
+    }
+
+    /// git の出力が UTF-8 として正しいか
+    ///
+    /// 作者が未設定などで失敗したときは、出力が空なので `true` になる。理由は、続けて
+    /// 実行する `git commit` が示す。
+    fn prints_utf8(&self, args: &[&str]) -> Result<bool, AppError> {
+        Ok(std::str::from_utf8(&self.git_output(args)?.stdout).is_ok())
+    }
+
+    /// 既存のコミットの作者を、UTF-8 に変換して出力する git の引数
+    fn author_args(commit: &str) -> [&str; 7] {
+        [
+            "log",
+            "-1",
+            "--no-show-signature",
+            "--encoding=UTF-8",
+            "--format=%an%ae",
+            commit,
+            "--",
+        ]
+    }
+
+    /// 作者名かコミッター名が UTF-8 ではないため、UTF-8 のコミットに記録できないエラー
+    fn legacy_name_error() -> AppError {
+        AppError::ConfigError(
+            "コミットの作者名かコミッター名が UTF-8 ではないため、文字化けさせずに記録できません。`git config user.name` に UTF-8 の名前を、`git config i18n.commitEncoding` に UTF-8 を設定してから再実行してください"
+                .to_string(),
+        )
+    }
+
+    /// メッセージを書き込むコミットの文字コードを選ぶ
+    ///
+    /// `author` は、そのコミットに記録される作者を出力する git の引数。
+    ///
+    /// git は渡されたメッセージを変換せず、`i18n.commitEncoding` の文字コードで書かれたものとして
+    /// コミットに `encoding` ヘッダーを付ける。git-sc が渡すのは常に UTF-8 なので、利用者の設定が
+    /// `cp932` などのまま記録すると、どのツールで見ても文字化けするコミットが履歴に残る。
+    ///
+    /// ただし git は、作者名とコミッター名も同じ文字コードとして扱う。`user.name` も `cp932` で
+    /// 書いた環境で UTF-8 と記録すると、名前を Latin-1 とみなして書き換える。そのときは設定の
+    /// まま記録する。ASCII だけのメッセージなら、それで名前も文も正しく読める。それ以外は、
+    /// どちらで記録しても名前か文が文字化けするので止める。
+    fn commit_encoding(&self, author: &[&str], message: &str) -> Result<String, AppError> {
+        let Some(configured) = self.legacy_commit_encoding() else {
+            return Ok("UTF-8".to_string());
+        };
+        if self.prints_utf8(author)? && self.prints_utf8(&["var", "GIT_COMMITTER_IDENT"])? {
+            Ok("UTF-8".to_string())
+        } else if message.is_ascii() {
+            Ok(configured)
+        } else {
+            Err(Self::legacy_name_error())
+        }
+    }
+
+    /// `target` より新しいコミットを、`encoding` に変換して読む
+    ///
+    /// 1 件につき、ハッシュ・記録された文字コード・作者と文の 3 つを返す。変換できない
+    /// コミットは、git が元のバイト列のまま出力する。
+    fn commits_after(&self, target: &str, encoding: &str) -> Result<Vec<[Vec<u8>; 3]>, AppError> {
+        let output = self.git_output(&[
+            "log",
+            "--no-show-signature",
+            &format!("--encoding={encoding}"),
+            "-z",
+            "--format=%H%x00%e%x00%an%ae%B",
+            &format!("{target}..HEAD"),
+            "--",
+        ])?;
+        if !output.status.success() {
+            return Err(Self::git_failure(&output));
+        }
+        let mut fields = output.stdout.split(|byte| *byte == 0);
+        let mut commits = Vec::new();
+        while let (Some(hash), Some(encoding), Some(text)) =
+            (fields.next(), fields.next(), fields.next())
+        {
+            commits.push([hash.to_vec(), encoding.to_vec(), text.to_vec()]);
+        }
+        Ok(commits)
+    }
+
+    /// UTF-8 のコミッター名が混ざっても、今読めている作者名と文を失わないか。
+    ///
+    /// `%e` は元の文字コードを返すため、UTF-8 への変換に成功したかは分からない。
+    /// raw 形式では変換できたコミットから encoding ヘッダーが消える。ヘッダーが
+    /// 残るものはすでに変換前のバイト列で表示されており、同じ設定で積み直せる。
+    fn can_replay_with_utf8_committer(
+        &self,
+        target: &str,
+        configured: &str,
+        commits: &[[Vec<u8>; 3]],
+    ) -> Result<bool, AppError> {
+        let output = self.git_output(&[
+            "log",
+            "-z",
+            "--no-show-signature",
+            "--no-notes",
+            "--no-decorate",
+            "--no-color",
+            "--encoding=UTF-8",
+            "--format=raw",
+            &format!("{target}..HEAD"),
+            "--",
+        ])?;
+        if !output.status.success() {
+            return Err(Self::git_failure(&output));
+        }
+        let mut records = output.stdout.split(|byte| *byte == 0);
+        for [hash, encoding, text] in commits {
+            let mut lines = records
+                .next()
+                .unwrap_or_default()
+                .split(|byte| *byte == b'\n');
+            if lines.next().and_then(|line| line.strip_prefix(b"commit ")) != Some(hash.as_slice())
+            {
+                return Ok(false);
+            }
+            if text.is_ascii() || (encoding.is_empty() && std::str::from_utf8(text).is_err()) {
+                continue;
+            }
+            let mut headers = lines.take_while(|line| !line.is_empty());
+            if !headers.any(|line| {
+                line.strip_prefix(b"encoding ")
+                    .is_some_and(|name| name.eq_ignore_ascii_case(configured.as_bytes()))
+            }) {
+                return Ok(false);
+            }
+        }
+        Ok(records.all(|record| record.is_empty()))
+    }
+
+    /// `target` より新しいコミットを rebase で積み直すときの文字コードを選ぶ
+    ///
+    /// git は作者名と文を `i18n.commitEncoding` へ変換して積み直し、変換できなければ元の
+    /// バイト列に変換後の印だけを付ける。UTF-8 の印を付けるときは、不正なバイト列を Latin-1
+    /// とみなして書き換える。`cp932` の設定では絵文字を含むコミットが、UTF-8 では `encoding`
+    /// ヘッダーの無い `cp932` のコミットが、警告だけで文字化けする。
+    ///
+    /// そこで、今読める文をどれも失わない文字コードを選び、無ければ止める。両方とも使える
+    /// なら、設定のままで元のバイト列が残るときだけ設定を選び、ほかは UTF-8 にする。
+    fn replay_encoding(&self, target: &str) -> Result<String, AppError> {
+        let is_utf8 = |text: &[u8]| std::str::from_utf8(text).is_ok();
+        let commits = self.commits_after(target, "UTF-8")?;
+        let unconvertible = commits.iter().find(|[_, _, text]| !is_utf8(text));
+        let mut utf8_keeps_text = unconvertible.is_none();
+
+        if let Some(configured) = self.legacy_commit_encoding() {
+            let committer = self.git_output(&["var", "GIT_COMMITTER_IDENT"])?.stdout;
+            utf8_keeps_text &= is_utf8(&committer);
+            // UTF-8 のコミッター名が混ざると、設定の文字コードで書いた文まで読めなくなる
+            if !committer.is_ascii() && is_utf8(&committer) {
+                if utf8_keeps_text {
+                    return Ok("UTF-8".to_string());
+                }
+                if self.can_replay_with_utf8_committer(target, &configured, &commits)? {
+                    return Ok(configured);
+                }
+                return Err(AppError::InvalidArgument(format!(
+                    "対象より新しいコミットを UTF-8 と {configured} のどちらで積み直しても文字化けするため中止しました"
+                )));
+            }
+            let comparison = self.commits_after(target, &configured)?;
+            let mut keeps_text = true;
+            let mut keeps_bytes = true;
+            if commits.len() != comparison.len() {
+                return Err(AppError::InvalidArgument(
+                    "文字コードの確認中に履歴が変化しました".into(),
+                ));
+            }
+            for ([hash, encoding, text], [other_hash, _, other]) in commits.iter().zip(&comparison)
+            {
+                if hash != other_hash {
+                    return Err(AppError::InvalidArgument(
+                        "文字コードの確認中に履歴が変化しました".into(),
+                    ));
+                }
+                if text.is_ascii() {
+                    continue;
+                }
+                let recorded_as_configured = encoding.eq_ignore_ascii_case(configured.as_bytes());
+                let without_header = encoding.is_empty();
+                if text == other {
+                    // 変換できずに元のバイト列が残る。読める UTF-8 だった文は、印だけが
+                    // 設定の文字コードに変わって文字化けする
+                    keeps_text &= recorded_as_configured || without_header && !is_utf8(text);
+                } else {
+                    // 設定の文字コードで書ける文。ほかの文字コードの印が付いたコミットは、
+                    // 変換できたのかを出力から見分けられないので除く
+                    keeps_text &= recorded_as_configured || without_header;
+                    keeps_bytes &= recorded_as_configured;
+                }
+            }
+            if keeps_text && (keeps_bytes || !utf8_keeps_text) {
+                return Ok(configured);
+            }
+        }
+        if utf8_keeps_text {
+            return Ok("UTF-8".to_string());
+        }
+        Err(match unconvertible {
+            Some([hash, ..]) => AppError::InvalidArgument(format!(
+                "対象より新しいコミット {} に、UTF-8 へ変換できない文字があります。rebase で積み直すと文字化けするため中止しました",
+                String::from_utf8_lossy(hash).trim()
+            )),
+            None => Self::legacy_name_error(),
+        })
+    }
+
     /// 指定されたメッセージでコミットを作成
     pub fn commit(&self, message: &str) -> Result<(), AppError> {
+        let encoding = self.commit_encoding(&["var", "GIT_AUTHOR_IDENT"], message)?;
         // `commit.cleanup=strip` でもチケット番号などの `#` 行を消さない。
-        self.run_git_ok(&["commit", "--cleanup=whitespace", "-m", message])
+        self.run_git_ok(&[
+            "-c",
+            &format!("i18n.commitEncoding={encoding}"),
+            "commit",
+            "--cleanup=whitespace",
+            "-m",
+            message,
+        ])
     }
 
     /// リモートにpush
@@ -1257,7 +1555,10 @@ impl GitService {
     pub fn amend_commit(&self, message: &str) -> Result<(), AppError> {
         // depth 1 の shallow clone では HEAD 自身が境界で、amend すると親が外れる
         self.refuse_shallow_boundary(1)?;
+        let encoding = self.commit_encoding(&Self::author_args("HEAD"), message)?;
         self.run_git_ok(&[
+            "-c",
+            &format!("i18n.commitEncoding={encoding}"),
             "commit",
             "--amend",
             "--only",
@@ -1280,10 +1581,10 @@ impl GitService {
     /// プレフィックススクリプトを実行してプレフィックスを取得
     ///
     /// 戻り値:
-    /// - `Some(ScriptResult::Prefix(s))`: スクリプトがプレフィックスを返した（exit 0 + 内容あり）
-    /// - `Some(ScriptResult::Empty)`: スクリプトが空を返した（exit 0 + 内容なし）→ プレフィックスなし
-    /// - `Some(ScriptResult::Failed)`: スクリプトが失敗した（exit 1）→ AI生成メッセージを使用
-    /// - `None`: スクリプトの実行自体に失敗
+    /// - `Ok(ScriptResult::Prefix(s))`: スクリプトがプレフィックスを返した（exit 0 + 内容あり）
+    /// - `Ok(ScriptResult::Empty)`: スクリプトが空を返した（exit 0 + 内容なし）→ プレフィックスなし
+    /// - `Ok(ScriptResult::Failed)`: スクリプトが失敗した（exit 1）→ AI生成メッセージを使用
+    /// - `Err(理由)`: 起動できなかったか、0 と 1 以外で終わった
     ///
     /// スクリプトの stderr は直接ターミナルに出力されます。
     pub fn run_prefix_script(
@@ -1291,7 +1592,7 @@ impl GitService {
         script: &str,
         remote_url: &str,
         branch: &str,
-    ) -> Option<ScriptResult> {
+    ) -> Result<ScriptResult, String> {
         use std::process::Stdio;
 
         let base_dir = self.prefix_script_base_dir();
@@ -1302,7 +1603,7 @@ impl GitService {
             .current_dir(base_dir)
             .stderr(Stdio::inherit()) // stderrは直接ターミナルに出力
             .output()
-            .ok()?;
+            .map_err(|e| e.to_string())?;
 
         if output.status.success() {
             let prefix = String::from_utf8_lossy(&output.stdout).to_string();
@@ -1310,15 +1611,15 @@ impl GitService {
             // プレフィックスとして意図された末尾スペースは保持する。
             let prefix = prefix.trim_end_matches(['\r', '\n']).to_string();
             if prefix.trim().is_empty() {
-                Some(ScriptResult::Empty)
+                Ok(ScriptResult::Empty)
             } else {
-                Some(ScriptResult::Prefix(prefix))
+                Ok(ScriptResult::Prefix(prefix))
             }
         } else if output.status.code() == Some(1) {
             // 終了コード 1 は「AI 生成メッセージをそのまま使用」の明示シグナル。
-            Some(ScriptResult::Failed)
+            Ok(ScriptResult::Failed)
         } else {
-            None
+            Err(output.status.to_string())
         }
     }
 
@@ -1561,6 +1862,7 @@ impl GitService {
         self.run_git(&[
             "log",
             "--no-show-signature",
+            "--encoding=UTF-8",
             "-1",
             "--format=%s",
             "--end-of-options",
@@ -1675,9 +1977,7 @@ impl GitService {
             if self.has_merge_commits_in_range(1)? {
                 return Err(AppError::HasMergeCommits);
             }
-            // depth 1 の shallow clone では HEAD 自身が境界になり、amend でも親が外れる
-            self.refuse_shallow_boundary(1)?;
-            return self.amend_commit_message(new_message);
+            return self.amend_commit(new_message);
         }
 
         // n は HEAD~n（first-parent 深さ）として使うため、判定も first-parent 深さで揃える。
@@ -1693,6 +1993,11 @@ impl GitService {
 
         // shallow clone の境界は first-parent の終端に見え、下の `--root` 経路に入ってしまう
         self.refuse_shallow_boundary(n)?;
+
+        // 書き換える対象と、その後ろに積み直すコミットの文字コードは別々に選ぶ
+        let target = format!("HEAD~{}", n - 1);
+        let target_encoding = self.commit_encoding(&Self::author_args(&target), new_message)?;
+        let replay_encoding = self.replay_encoding(&target)?;
 
         // 一意な一時ファイルにメッセージを保存
         let msg_file = TempRewordMessageFile::create(new_message)?;
@@ -1715,7 +2020,8 @@ impl GitService {
         //   「amend すると空になる」として拒否される)
         // - メッセージファイルのパスは todo に書かず `$GIT_SC_MSG_FILE` のまま残し、exec を
         //   実行するシェルに展開させる(パスをシェル文字列に埋め込まない)。スクリプト中の
-        //   `\"\$GIT_SC_MSG_FILE\"` は内側の sh で `"$GIT_SC_MSG_FILE"` という文字列になる
+        //   `\"\$GIT_SC_MSG_FILE\"` は内側の sh で `"$GIT_SC_MSG_FILE"` という文字列になる。
+        //   利用者の設定から来る文字コードの名前も、同じ形で渡す
         // rebase 全体は `commit.cleanup=verbatim` に固定し、pick するだけの他コミットの
         // メッセージ(末尾空白・連続空行・`#` 行)を利用者の cleanup 設定から守る。
         // exec の `--cleanup=whitespace` は対象の 1 コミットだけに効く。
@@ -1742,7 +2048,7 @@ impl GitService {
             r#"sh -c 'IFS= read -r first < "$1" || exit 1; "#,
             r#"case "$first" in "pick "*) ;; "#,
             r#"*) echo "git-sc: unexpected rebase todo (first line is not a pick)" >&2; exit 1;; esac; "#,
-            r#"{ printf "%s\n" "$first" "exec git commit --amend --only --allow-empty --cleanup=whitespace -F \"\$GIT_SC_MSG_FILE\""; "#,
+            r#"{ printf "%s\n" "$first" "exec git -c \"i18n.commitEncoding=\$GIT_SC_ENCODING\" commit --amend --only --allow-empty --cleanup=whitespace -F \"\$GIT_SC_MSG_FILE\""; "#,
             r#"sed 1d "$1"; } > "$1.git-sc" && mv "$1.git-sc" "$1"' --"#
         )
         .to_string();
@@ -1771,7 +2077,8 @@ impl GitService {
         rebase_cmd
             .args(["-c", "rebase.abbreviateCommands=false"])
             .args(["-c", "rebase.updateRefs=false"])
-            .args(["-c", "commit.cleanup=verbatim"]);
+            .args(["-c", "commit.cleanup=verbatim"])
+            .args(["-c", &format!("i18n.commitEncoding={replay_encoding}")]);
         rebase_cmd
             .arg("rebase")
             .arg("-i")
@@ -1797,6 +2104,7 @@ impl GitService {
             .env("GIT_EDITOR", editor)
             .env("EDITOR", editor)
             .env("GIT_SC_MSG_FILE", msg_file.path().as_os_str())
+            .env("GIT_SC_ENCODING", &target_encoding)
             .current_dir(&self.repo_path)
             .output()
             .map_err(|e| AppError::GitError(e.to_string()))?;
@@ -1819,18 +2127,6 @@ impl GitService {
         }
 
         Ok(())
-    }
-
-    /// コミットメッセージを変更（amend）
-    fn amend_commit_message(&self, new_message: &str) -> Result<(), AppError> {
-        self.run_git_ok(&[
-            "commit",
-            "--amend",
-            "--only",
-            "--cleanup=whitespace",
-            "-m",
-            new_message,
-        ])
     }
 }
 
@@ -3565,7 +3861,7 @@ index 555..666 100644
         let result = service.run_prefix_script(relative_script_path, "origin", "main");
 
         match result {
-            Some(ScriptResult::Prefix(prefix)) => assert_eq!(prefix.trim(), "RELATIVE-PREFIX"),
+            Ok(ScriptResult::Prefix(prefix)) => assert_eq!(prefix.trim(), "RELATIVE-PREFIX"),
             other => panic!("unexpected result: {:?}", other),
         }
     }
@@ -3603,7 +3899,7 @@ index 555..666 100644
         );
 
         match result {
-            Some(ScriptResult::Prefix(prefix)) => assert_eq!(prefix.trim(), "ROOT-CWD"),
+            Ok(ScriptResult::Prefix(prefix)) => assert_eq!(prefix.trim(), "ROOT-CWD"),
             other => panic!("unexpected result: {:?}", other),
         }
     }
@@ -3631,10 +3927,7 @@ index 555..666 100644
 
         let result = service.run_prefix_script(script_relative_path, "origin", "main");
 
-        assert_eq!(
-            result,
-            Some(ScriptResult::Prefix("TICKET-123 ".to_string()))
-        );
+        assert_eq!(result, Ok(ScriptResult::Prefix("TICKET-123 ".to_string())));
     }
 
     #[test]
@@ -3660,11 +3953,11 @@ index 555..666 100644
 
         let result = service.run_prefix_script(script_relative_path, "origin", "main");
 
-        assert_eq!(result, Some(ScriptResult::Failed));
+        assert_eq!(result, Ok(ScriptResult::Failed));
     }
 
     #[test]
-    fn test_run_prefix_script_non_one_exit_returns_none() {
+    fn test_run_prefix_script_non_one_exit_returns_reason() {
         let temp_dir = setup_temp_git_repo();
         let repo = temp_dir.path();
 
@@ -3684,9 +3977,23 @@ index 555..666 100644
             repo_path: repo.to_path_buf(),
         };
 
-        let result = service.run_prefix_script(script_relative_path, "origin", "main");
+        let reason = service
+            .run_prefix_script(script_relative_path, "origin", "main")
+            .unwrap_err();
 
-        assert_eq!(result, None);
+        assert!(reason.contains('2'), "{reason}");
+    }
+
+    #[test]
+    fn test_run_prefix_script_missing_file_returns_reason() {
+        let temp_dir = setup_temp_git_repo();
+        let service = GitService::with_repo_path(temp_dir.path().to_path_buf());
+
+        let reason = service
+            .run_prefix_script("scripts/no-such-script", "origin", "main")
+            .unwrap_err();
+
+        assert!(reason.contains("os error"), "{reason}");
     }
 
     /// 最古コミットを含む範囲でも reword できることを検証する
@@ -6766,6 +7073,283 @@ Binary files /dev/null and b/script.bin differ"#;
         assert_eq!(
             service.get_commit_message_by_hash("v1").unwrap(),
             "feat: tagged subject"
+        );
+    }
+
+    // ============================================================
+    // 名前や履歴が UTF-8 でないリポジトリ
+    // ============================================================
+
+    /// reword の対象より新しいコミット。文は `Ascii` を除いて「日本」を含む
+    #[derive(Clone, Copy, Debug)]
+    enum Newer {
+        Legacy,
+        /// 作者名だけが UTF-8 なので、全体はどちらの文字コードとしても読めない
+        LegacyWithUtf8Author,
+        LegacyWithoutHeader,
+        /// 以前の git-sc が `cp932` の設定で残した、印と中身が違うコミット
+        Utf8MarkedAsLegacy,
+        Utf8,
+        /// cp932 では書けない文字を含む
+        Emoji,
+        Ascii,
+    }
+
+    impl Newer {
+        /// 作者名、`encoding` ヘッダー、件名
+        fn parts(self) -> (&'static str, &'static str, &'static [u8]) {
+            const LEGACY: &str = "encoding cp932\n";
+            const SUBJECT: &[u8] = b"fix: \x93\xfa\x96\x7b";
+            match self {
+                Self::Legacy => ("Yamada", LEGACY, SUBJECT),
+                Self::LegacyWithUtf8Author => ("山田太郎", LEGACY, SUBJECT),
+                Self::LegacyWithoutHeader => ("Yamada", "", SUBJECT),
+                Self::Utf8MarkedAsLegacy => ("山田太郎", LEGACY, "fix: 日本".as_bytes()),
+                Self::Utf8 => ("山田太郎", "", "fix: 日本".as_bytes()),
+                Self::Emoji => ("Yamada", "", "fix: 日本 🎉".as_bytes()),
+                Self::Ascii => ("Yamada", "", b"fix: ascii"),
+            }
+        }
+    }
+
+    /// 積み直しの前後で比べる、1 件のコミットの内容
+    #[derive(Debug)]
+    struct Snapshot {
+        encoding: String,
+        /// 作者名と文の元のバイト列(積み直しで変わる親・コミッターと、文字コードの印を除く)
+        bytes: Vec<Vec<u8>>,
+        /// git が UTF-8 へ変換して見せる作者名と文。変換できないと、元のバイト列になる
+        shown: Vec<u8>,
+    }
+
+    /// 後ろに `newer` が並ぶコミットを reword し、後続の文が失われていないことを確かめる。
+    ///
+    /// 返すのは、積み直した後続のコミットに付いた文字コード(UTF-8 なら空)。何も
+    /// 書き換えずに止まったときは `None`。
+    fn reword_below(repo: &Path, newer: &[Newer], message: &str) -> Option<String> {
+        let git = |args: &[&str]| {
+            let output = Command::new("git")
+                .args(args)
+                .current_dir(repo)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{args:?}: {output:?}");
+            output.stdout
+        };
+        for subject in ["base", "target"] {
+            run_git_in(repo, &["commit", "--allow-empty", "-m", subject]);
+        }
+        // git commit は不正なバイト列を直してしまうため、オブジェクトを直接作る
+        for kind in newer {
+            let (author, encoding, subject) = kind.parts();
+            let mut object = format!(
+                "tree {}\nparent {}\n\
+                 author {author} <yamada@example.com> 1700000000 +0900\n\
+                 committer {author} <yamada@example.com> 1700000000 +0900\n{encoding}\n",
+                git_output_in(repo, &["write-tree"]),
+                git_output_in(repo, &["rev-parse", "HEAD"]),
+            )
+            .into_bytes();
+            object.extend_from_slice(subject);
+            object.push(b'\n');
+            std::fs::write(repo.join(".git/newer"), object).unwrap();
+            let hash = git_output_in(repo, &["hash-object", "-t", "commit", "-w", ".git/newer"]);
+            run_git_in(repo, &["reset", "--soft", &hash]);
+        }
+        let take_snapshots = || -> Vec<Snapshot> {
+            (0..newer.len())
+                .map(|age| format!("HEAD~{age}"))
+                .map(|rev| Snapshot {
+                    encoding: git_output_in(repo, &["log", "-1", "--format=%e", &rev]),
+                    bytes: git(&["cat-file", "commit", &rev])
+                        .split(|byte| *byte == b'\n')
+                        .filter(|line| {
+                            !["parent ", "committer ", "encoding "]
+                                .iter()
+                                .any(|header| line.starts_with(header.as_bytes()))
+                        })
+                        .map(<[u8]>::to_vec)
+                        .collect(),
+                    shown: git(&["log", "-1", "--encoding=UTF-8", "--format=%an/%B", &rev]),
+                })
+                .collect()
+        };
+        let head = git_output_in(repo, &["rev-parse", "HEAD"]);
+        let before = take_snapshots();
+
+        let result =
+            GitService::with_repo_path(repo.to_path_buf()).reword_commit(newer.len() + 1, message);
+
+        if let Err(reason) = result {
+            assert!(reason.to_string().contains("文字化け"), "{reason}");
+            assert_eq!(git_output_in(repo, &["rev-parse", "HEAD"]), head);
+            return None;
+        }
+        let after = take_snapshots();
+        for (old, new) in before.iter().zip(&after) {
+            let was_readable = std::str::from_utf8(&old.shown).is_ok();
+            if was_readable {
+                assert_eq!(new.shown, old.shown, "読めていた文が変わった: {old:?}");
+            }
+            if !was_readable || new.encoding == old.encoding {
+                assert_eq!(new.bytes, old.bytes, "元のバイト列が残らない: {old:?}");
+            }
+            assert_eq!(new.encoding, after[0].encoding);
+        }
+        let target = format!("HEAD~{}", newer.len());
+        assert_eq!(
+            git_output_in(
+                repo,
+                &["log", "-1", "--encoding=UTF-8", "--format=%s", &target]
+            ),
+            message
+        );
+        Some(after[0].encoding.clone())
+    }
+
+    /// 名前も `i18n.commitEncoding` も cp932 の環境で、作者名とコミッター名を壊さない。
+    ///
+    /// git は名前もメッセージと同じ文字コードとみなすので、常に UTF-8 と記録すると、
+    /// 元は正しかった名前のほうが文字化けする。
+    #[test]
+    #[cfg(unix)]
+    fn test_names_outside_utf8_are_not_corrupted() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let temp_dir = setup_temp_git_repo();
+        let repo = temp_dir.path();
+        run_git_in(repo, &["config", "i18n.commitEncoding", "cp932"]);
+        // 「山田」の cp932
+        let config = Command::new("git")
+            .args(["config", "user.name"])
+            .arg(std::ffi::OsStr::from_bytes(b"\x8eR\x93c"))
+            .current_dir(repo)
+            .output()
+            .unwrap();
+        assert!(config.status.success());
+        let service = GitService::with_repo_path(repo.to_path_buf());
+        let stage = |contents: &str| {
+            std::fs::write(repo.join("f.txt"), contents).unwrap();
+            run_git_in(repo, &["add", "f.txt"]);
+        };
+
+        // ASCII だけのメッセージは、設定のまま記録すれば名前も文も読める
+        stage("1");
+        service.commit("fix: first").unwrap();
+        stage("2");
+        service.commit("fix: second").unwrap();
+        service.amend_commit("fix: amended").unwrap();
+        service.reword_commit(2, "fix: reworded").unwrap();
+        assert_eq!(
+            git_output_in(repo, &["log", "--encoding=UTF-8", "--format=%an/%cn/%s"]),
+            "山田/山田/fix: amended\n山田/山田/fix: reworded"
+        );
+
+        // それ以外は名前か文のどちらかが必ず文字化けするので、何も書き換えずに止める
+        stage("3");
+        let before = git_output_in(repo, &["rev-parse", "HEAD"]);
+        for result in [
+            service.commit("fix: 修正"),
+            service.amend_commit("fix: 修正"),
+            service.reword_commit(2, "fix: 修正"),
+        ] {
+            assert!(
+                matches!(&result, Err(AppError::ConfigError(reason)) if reason.contains("user.name")),
+                "{result:?}"
+            );
+        }
+        assert_eq!(git_output_in(repo, &["rev-parse", "HEAD"]), before);
+
+        // 後続に UTF-8 のコミットがあっても、cp932 で書ける文なら失わずに積み直せる
+        run_git_in(repo, &["reset", "--hard"]);
+        let newer = [Newer::Legacy, Newer::Ascii, Newer::Utf8];
+        assert_eq!(
+            reword_below(repo, &newer, "fix: again").as_deref(),
+            Some("cp932")
+        );
+        assert_eq!(reword_below(repo, &[Newer::Emoji], "fix: again"), None);
+    }
+
+    /// reword は、対象より新しいコミットの読めていた文を、文字コードの変換で失わない。
+    ///
+    /// そのまま rebase すると、git は変換できない文を、警告だけで書き換えるか、印だけを
+    /// 変えて積み直す。
+    #[rstest]
+    #[case::configured(Some("cp932"), "Test User", &[Newer::Legacy, Newer::Ascii], Some("cp932"))]
+    #[case::configured_unreadable(
+        Some("cp932"),
+        "Test User",
+        &[Newer::LegacyWithUtf8Author, Newer::LegacyWithoutHeader],
+        Some("cp932")
+    )]
+    #[case::configured_with_emoji(
+        Some("cp932"),
+        "Test User",
+        &[Newer::Legacy, Newer::Emoji],
+        Some("")
+    )]
+    #[case::configured_unreadable_with_utf8(
+        Some("cp932"),
+        "Test User",
+        &[Newer::LegacyWithUtf8Author, Newer::Utf8],
+        Some("cp932")
+    )]
+    #[case::configured_unreadable_with_emoji(
+        Some("cp932"),
+        "Test User",
+        &[Newer::LegacyWithUtf8Author, Newer::Emoji],
+        None
+    )]
+    #[case::utf8_committer(
+        Some("cp932"),
+        "山田太郎",
+        &[Newer::Legacy, Newer::Utf8MarkedAsLegacy],
+        Some("")
+    )]
+    #[case::utf8_committer_unreadable(
+        Some("cp932"),
+        "山田太郎",
+        &[Newer::LegacyWithUtf8Author, Newer::Utf8MarkedAsLegacy, Newer::Ascii],
+        Some("cp932")
+    )]
+    // 設定のままではコミッター名と混ざって前者が、UTF-8 では後者が文字化けする
+    #[case::utf8_committer_with_both(
+        Some("cp932"),
+        "山田太郎",
+        &[Newer::Legacy, Newer::LegacyWithUtf8Author],
+        None
+    )]
+    // 前者は UTF-8 に変換できず、後者を cp932 に変換するとコミッター名と混在する。
+    #[case::utf8_committer_with_unmarked_utf8(
+        Some("cp932"),
+        "山田太郎",
+        &[Newer::LegacyWithUtf8Author, Newer::Utf8],
+        None
+    )]
+    #[case::default_setting(None, "山田太郎", &[Newer::Legacy, Newer::Emoji], Some(""))]
+    #[case::default_setting_unreadable(None, "Test User", &[Newer::LegacyWithUtf8Author], None)]
+    #[case::default_setting_without_header(
+        None,
+        "Test User",
+        &[Newer::LegacyWithoutHeader],
+        None
+    )]
+    fn test_reword_does_not_corrupt_newer_commits_outside_utf8(
+        #[case] configured: Option<&str>,
+        #[case] committer: &str,
+        #[case] newer: &[Newer],
+        #[case] encoding: Option<&str>,
+    ) {
+        let temp_dir = setup_temp_git_repo();
+        let repo = temp_dir.path();
+        run_git_in(repo, &["config", "user.name", committer]);
+        if let Some(name) = configured {
+            run_git_in(repo, &["config", "i18n.commitEncoding", name]);
+        }
+
+        assert_eq!(
+            reword_below(repo, newer, "fix: 対象を修正").as_deref(),
+            encoding
         );
     }
 }

@@ -496,11 +496,13 @@ impl AiService {
     ///
     /// macOS は約 1 MB (ARG_MAX = 1,048,576)、Linux は約 2 MB (ARG_MAX = 2,097,152) が一般的だが、
     /// 環境変数や他の引数も同じ領域を共有するため、安全側に倒して 512 KiB を上限とする。
-    /// 通常運用では `MAX_DIFF_CHARS` で diff が打ち切られるため、ここに到達するのは異常ケース。
+    /// diff の本文は `MAX_DIFF_CHARS` で打ち切られるが、全ファイルの一覧には上限が無いので、
+    /// 数千ファイルを変えるコミットでは超えることがある。この差分に限った失敗なので、
+    /// クールダウンに入れない `AiProviderInputError` にする。
     pub(super) fn check_arg_size_limit(prompt: &str) -> Result<(), AppError> {
         const MAX_ARG_BYTES: usize = 512 * 1024;
         if prompt.len() > MAX_ARG_BYTES {
-            return Err(AppError::AiProviderError(format!(
+            return Err(AppError::AiProviderInputError(format!(
                 "Prompt is too large for Antigravity CLI argument: {} bytes > {} byte limit. \
                  Reduce the diff size or use a different provider.",
                 prompt.len(),

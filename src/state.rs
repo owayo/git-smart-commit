@@ -135,7 +135,9 @@ impl State {
         lock.lock()
             .map_err(|e| AppError::ConfigError(format!("Failed to lock state: {e}")))?;
 
-        let mut state = Self::load_from_path(path)?;
+        // 読めない状態ファイルは空とみなして作り直す。ここで諦めると壊れたファイルが残り続け、
+        // 以後の失敗がどれも記録されない。失われるのは後回しの手掛かりだけで、設定ではない。
+        let mut state = Self::load_from_path(path).unwrap_or_default();
         state.record_failure(step);
         // 状態はリポジトリ間で共有するため、各リポジトリのクールダウン時間で掃除しない。
         state.prune_after_failure();
@@ -238,9 +240,13 @@ impl State {
         let key = step.cooldown_key();
         let now = Self::now();
         let cooldown_secs = Self::cooldown_secs(cooldown_minutes);
-        self.failures
-            .iter()
-            .any(|f| f.key == key && now.saturating_sub(f.failed_at) < cooldown_secs)
+        self.failures.iter().any(|f| {
+            // 先の日付の記録は、時計が進んでいた間に書かれたもの。経過時間が分からないので使わない
+            f.key == key
+                && now
+                    .checked_sub(f.failed_at)
+                    .is_some_and(|elapsed| elapsed < cooldown_secs)
+        })
     }
 
     /// 失敗を記録したあとの掃除。件数が上限を超えたときだけ、古い記録から落とす
@@ -849,6 +855,35 @@ mod tests {
         assert!(state.is_demoted(&step("gemini"), 60));
         assert!(state.is_demoted(&step("claude"), 60));
         assert!(!state.is_demoted(&step("codex"), 60));
+    }
+
+    /// 時計が進んでいた間の失敗を、時刻を直したあとまでクールダウンさせない。
+    ///
+    /// 先の日付の記録を「経過 0 秒」と読むと、その日付になるまで後回しが続く。
+    #[test]
+    fn test_failure_recorded_in_the_future_is_not_demoted() {
+        let mut state = State::default();
+        push_failure(&mut state, "codex", State::now() + 24 * 60 * 60);
+
+        assert!(!state.is_demoted(&step("codex"), 60));
+    }
+
+    /// 状態ファイルが壊れていても、次の失敗から記録し直せる。
+    ///
+    /// 読めないことを理由に保存をやめると、壊れたファイルが残り続け、以後の失敗が
+    /// どれも記録されない(保存の失敗は画面にも出ないので、気付けない)。
+    #[test]
+    fn test_persist_failure_replaces_a_broken_state_file() {
+        for broken in [&b"failures = [[["[..], &[0xff, 0xfe, 0x00]] {
+            let dir = tempfile::TempDir::new().unwrap();
+            let path = dir.path().join(".providers-state");
+            fs::write(&path, broken).unwrap();
+
+            State::persist_failure_at(&path, &step("codex")).unwrap();
+
+            let state = State::load_from_path(&path).unwrap();
+            assert!(state.is_demoted(&step("codex"), 60), "{broken:?}");
+        }
     }
 
     #[test]

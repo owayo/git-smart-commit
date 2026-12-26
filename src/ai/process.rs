@@ -365,8 +365,26 @@ impl AiService {
             stdout: stdout_str.into(),
             stderr: stderr_str.into(),
         };
-        Self::process_provider_output_detailed(provider, exit_status, &mut output)
+        Self::process_provider_output_detailed(provider, exit_status, &mut output, "")
             .map(|cleaned| cleaned.message)
+    }
+
+    /// Codex が標準エラーに書き戻した入力を、失敗理由として表示・記録しない。
+    /// 途中で出力が切れた場合にも備えて、実際に送った指示と行単位で照合する。
+    /// 元の標準エラーは full ログとバイト数の集計用に残す。
+    fn provider_diagnostic(stderr: &str, provider: &AiProvider, prompt: &str) -> String {
+        if !matches!(provider, AiProvider::Codex) || prompt.is_empty() {
+            return Self::extract_error(stderr, provider);
+        }
+        let input: std::collections::HashSet<_> = prompt.lines().map(str::trim).collect();
+        let mut diagnostic = String::new();
+        for line in stderr.lines() {
+            if !input.contains(line.trim()) {
+                diagnostic.push_str(line);
+                diagnostic.push('\n');
+            }
+        }
+        Self::extract_error(&diagnostic, provider)
     }
 
     /// `process_provider_output` に、応答を包んでいたタグ名を添えた版
@@ -374,14 +392,15 @@ impl AiService {
         provider: &AiProvider,
         exit_status: ExitStatus,
         output: &mut CapturedOutput,
+        prompt: &str,
     ) -> Result<CleanedResponse, AppError> {
         let stderr_str = &output.stderr;
         if matches!(provider, AiProvider::Claude) {
             let json = std::mem::take(&mut output.stdout);
             output.stdout = Self::claude_result_text(exit_status, &json, stderr_str)?;
         } else if !exit_status.success() {
-            return Err(Self::classify_cli_error(Self::extract_error(
-                stderr_str, provider,
+            return Err(Self::classify_cli_error(Self::provider_diagnostic(
+                stderr_str, provider, prompt,
             )));
         }
 
@@ -411,7 +430,7 @@ impl AiService {
                 return Err(AppError::AiProviderEmptyResponse(format!(
                     "{} returned an empty response (stderr: {})",
                     provider.name(),
-                    Self::extract_error(stderr_str, provider)
+                    Self::provider_diagnostic(stderr_str, provider, prompt)
                 )));
             }
             return Err(AppError::AiProviderEmptyResponse(format!(

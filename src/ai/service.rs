@@ -18,6 +18,7 @@ use crate::config::{
 use crate::devlog::TokenUsageRecord;
 use crate::devlog::{AttemptRecord, DevLog, Input};
 use crate::error::AppError;
+use crate::git::CHANGE_OVERVIEW_HEADER;
 use crate::state::State;
 
 /// AIプロバイダーの種類
@@ -34,7 +35,17 @@ pub enum AiProvider {
     Api(ApiProvider),
 }
 
+/// 1 回の呼び出しに使う制限時間の上限(1 年)。
+///
+/// 期限は現在時刻に足して求めるため、`u64` の最大値に近い設定では足し算があふれる。
+/// API の通信ライブラリはそこで異常終了し、Apple Intelligence は必ず失敗する。
+const MAX_PROVIDER_TIMEOUT_SECONDS: u64 = 365 * 24 * 60 * 60;
+
 impl AiProvider {
+    /// `-p` と設定の `providers` に書ける名前。誤った名前を知らせる文面に使う。
+    pub const VALID_NAMES: &'static str = "antigravity (alias: agy, gemini), codex, claude, \
+         opencode, grok, apple-intelligence, openai-api, claude-api";
+
     fn model_in(self, models: &ModelsConfig) -> &str {
         match self {
             Self::Antigravity => &models.antigravity,
@@ -190,10 +201,31 @@ impl AiService {
         };
 
         // provider が解決できるステップだけを残す(不明な provider 名は除外)。
-        let steps: Vec<ProviderStep> = reordered
+        // 黙って外すと、名前の書き間違いに気付けないまま、設定していない既定のチェーンへ
+        // 差分が送られる。hook から --quiet で動かしていても気付けるよう必ず知らせる。
+        let (steps, unknown): (Vec<ProviderStep>, Vec<ProviderStep>) = reordered
             .into_iter()
-            .filter(|s| AiProvider::from_str(&s.provider).is_some())
-            .collect();
+            .partition(|s| AiProvider::from_str(&s.provider).is_some());
+        if !unknown.is_empty() {
+            let names: Vec<String> = unknown
+                .iter()
+                .map(|s| format!("'{}'", s.provider))
+                .collect();
+            let fallback = if steps.is_empty() {
+                "使えるプロバイダーが残らないため、-p の指定が無ければ既定のチェーンを使います。"
+            } else {
+                ""
+            };
+            eprintln!(
+                "{}",
+                format!(
+                    "警告: providers の {} は使えない名前なので飛ばします。{fallback}有効な名前: {}",
+                    names.join("、"),
+                    AiProvider::VALID_NAMES
+                )
+                .yellow()
+            );
+        }
 
         // ai-usage 連携: `[ai_usage] enabled = true` のとき、5h/weekly 残量が閾値超過の
         // step を chain から除外する。snapshot 取得失敗や account 不一致は fail-open
@@ -222,7 +254,9 @@ impl AiService {
             openai_api_effort: config.openai_api_effort.clone(),
             claude_api_effort: config.claude_api_effort.clone(),
             api_keys: config.api_keys.clone(),
-            timeout_seconds: config.provider_timeout_seconds,
+            timeout_seconds: config
+                .provider_timeout_seconds
+                .min(MAX_PROVIDER_TIMEOUT_SECONDS),
             debug: false,
             debug_to_stderr: false,
             provider_override: false,
@@ -237,7 +271,7 @@ impl AiService {
     ///
     /// 返り値:
     /// - 1: フィルタ後の step 列
-    /// - 2: debug 用のメッセージ(空でなければ set_debug(true) 時に eprintln! される)
+    /// - 2: debug 用のメッセージ(空でなければ、デバッグ出力を有効にしたときに表示する)
     /// - 3: `gate_blocked` — 「snapshot 取得成功 & 入力 step は 1 件以上 & 全て
     ///   OverThreshold で除外」のときだけ true。fail-open (snapshot 取得失敗、
     ///   config 未設定、無効) や 入力 step が空のケースは false。
@@ -858,7 +892,7 @@ impl AiService {
 
     /// ログ集計と Apple の縮約で共用する、変更ファイルのヘッダー・要約行。
     pub(super) fn diff_file_entries(diff: &str) -> impl Iterator<Item = &str> {
-        let has_overview = diff.starts_with("[Complete change overview]\n");
+        let has_overview = diff.starts_with(CHANGE_OVERVIEW_HEADER);
         diff.lines().filter(move |line| {
             if has_overview {
                 return line.starts_with("[File] ");
@@ -912,7 +946,8 @@ impl AiService {
     ) -> Result<(String, &'static str), AppError> {
         let mut last_error = None;
         let prompts = PromptCache::new(input);
-        let mut previous_format = None;
+        // 直前に送った指示。変わったときだけデバッグ表示する。
+        let mut previous_prompt = None;
         // 応答を包んでいたタグ名を prefix として復元してよいかは、ステップに依らず決まる
         let expects_conventional =
             Self::expects_conventional_format(input.prefix_type, input.recent_commits);
@@ -944,14 +979,13 @@ impl AiService {
 
             for retry in 0.. {
                 let prompt = prompts.for_provider(provider, retry_for);
-                let format = std::mem::discriminant(prompt);
-                if previous_format.is_none() {
+                if previous_prompt.is_none() {
                     self.record_generation_input(input, prompt.text());
                 }
-                if self.debug && previous_format != Some(format) {
+                if self.debug && previous_prompt != Some(prompt.text()) {
                     self.print_debug_prompt(prompt.text());
                 }
-                previous_format = Some(format);
+                previous_prompt = Some(prompt.text());
 
                 // Apple Intelligence: fm-rs feature 有効時はネイティブ呼び出し
                 #[cfg(all(target_os = "macos", feature = "apple-ai"))]
@@ -1146,6 +1180,28 @@ impl AiService {
         result
     }
 
+    /// CLI を起動できなかった理由を `AppError` に直す
+    ///
+    /// Antigravity だけは指示を引数で渡すので、大きい差分では OS の引数長の上限を超える。
+    /// この差分に限った失敗なので、クールダウンに入れない `AiProviderInputError` にする。
+    fn spawn_error(provider: &AiProvider, error: &std::io::Error) -> AppError {
+        // Windows の上限超過 (ERROR_FILENAME_EXCED_RANGE) には対応する ErrorKind が無い。
+        let too_long = error.kind() == std::io::ErrorKind::ArgumentListTooLong
+            || (cfg!(windows) && error.raw_os_error() == Some(206));
+        if matches!(provider, AiProvider::Antigravity) && too_long {
+            return AppError::AiProviderInputError(format!(
+                "{} command line exceeds the OS length limit ({error}). \
+                 Reduce the diff or agent context, or use a different provider.",
+                provider.name()
+            ));
+        }
+        if error.kind() == std::io::ErrorKind::NotFound {
+            AppError::AiProviderError(format!("{} not found", provider.name()))
+        } else {
+            AppError::AiProviderError(error.to_string())
+        }
+    }
+
     /// プロバイダー呼び出しの本体
     ///
     /// デバッグ出力(コマンド表示・ストリーミング)の宛先は `self.debug_to_stderr` が
@@ -1243,20 +1299,7 @@ impl AiService {
         #[cfg(windows)]
         let mut other_launchers = None;
         let (exit_status, stdout_str, stderr_str) = loop {
-            let mut child = cmd.spawn().map_err(|e| {
-                // CreateProcessW counts the entire quoted command line in UTF-16 units.
-                #[cfg(windows)]
-                if matches!(provider, AiProvider::Antigravity) && e.raw_os_error() == Some(206) {
-                    return AppError::AiProviderError(
-                        "Antigravity command exceeds the Windows limit of 32,767 UTF-16 units. Reduce the diff or agent context.".into()
-                    );
-                }
-                if e.kind() == std::io::ErrorKind::NotFound {
-                    AppError::AiProviderError(format!("{} not found", provider.name()))
-                } else {
-                    AppError::AiProviderError(e.to_string())
-                }
-            })?;
+            let mut child = cmd.spawn().map_err(|e| Self::spawn_error(provider, &e))?;
 
             // I/O を並行処理して、プロンプトを受け取る CLI のパイプ詰まりを防ぐ。
             let (status, stdout, stderr) = self.run_process_with_timeout(
@@ -1339,7 +1382,7 @@ impl AiService {
 
         captured.stdout = stdout_str;
         captured.stderr = stderr_str;
-        Self::process_provider_output_detailed(provider, exit_status, captured)
+        Self::process_provider_output_detailed(provider, exit_status, captured, prompt)
     }
 }
 
@@ -1448,14 +1491,15 @@ mod tests {
     fn test_check_arg_size_limit_rejects_oversized_prompt() {
         // 512 KiB を超えるプロンプトは明確なエラーで拒否される
         let prompt = "x".repeat(512 * 1024 + 1);
-        let result = AiService::check_arg_size_limit(&prompt);
-        assert!(result.is_err());
-        let msg = result.unwrap_err().to_string();
+        let error = AiService::check_arg_size_limit(&prompt).unwrap_err();
+        let msg = error.to_string();
         assert!(
             msg.contains("Antigravity CLI") && msg.contains("byte limit"),
             "error message should mention Antigravity CLI and byte limit: {}",
             msg
         );
+        // 原因はこの差分の大きさなので、次の小さい差分まで後回しにしない
+        assert!(!AiService::should_record_failure(&error));
     }
 
     #[test]
@@ -1994,6 +2038,84 @@ mod tests {
         );
     }
 
+    /// 2 組のタグに分けて返された応答は、最初の 1 組だけを採る。
+    ///
+    /// 最初の開始タグから最後の閉じタグまでを採ると、`feat: a</commit> <commit>docs: b` や、
+    /// 本文の途中に 2 件目のメッセージとタグが混ざったものがそのままコミットされる。
+    #[rstest]
+    #[case(
+        "<commit>feat: add login</commit> <commit>docs: update guide</commit>",
+        "feat: add login"
+    )]
+    #[case(
+        "<commit>feat: add login</commit><commit>docs: update guide</commit>",
+        "feat: add login"
+    )]
+    #[case(
+        "<commit>feat: add login\n\n- form</commit>\n<commit>docs: update guide\n\n- usage</commit>",
+        "feat: add login\n\n- form"
+    )]
+    #[case(
+        "<commit>feat: add login\n\n- form</commit>\nor\n  <commit>feat: support login</commit>",
+        "feat: add login\n\n- form"
+    )]
+    #[case(
+        "<commit>feat: add login</commit> or <commit>feat: support login</commit>",
+        "feat: add login"
+    )]
+    #[case(
+        "1. <commit>feat: add login</commit> (recommended)\n2. <commit>feat: support login</commit>",
+        "feat: add login"
+    )]
+    // タグの字面について説明している 1 件の応答は、途中で切らない
+    #[case(
+        "<commit>docs: 例を <commit>feat: a</commit> から <commit>fix: b</commit> に変更</commit>",
+        "docs: 例を <commit>feat: a</commit> から <commit>fix: b</commit> に変更"
+    )]
+    #[case(
+        "<commit>fix: </commit> の後ろの <commit> を無視</commit>",
+        "fix: </commit> の後ろの <commit> を無視"
+    )]
+    #[case(
+        "<commit>fix: タグの扱いを修正\n\n- </commit> の断片を除去\n- <commit> の重複を無視</commit>",
+        "fix: タグの扱いを修正\n\n- </commit> の断片を除去\n- <commit> の重複を無視"
+    )]
+    fn test_clean_message_takes_the_first_of_two_commit_pairs(
+        #[case] input: &str,
+        #[case] expected: &str,
+    ) {
+        assert_eq!(
+            AiService::clean_message(input),
+            expected,
+            "input: {input:?}"
+        );
+    }
+
+    /// 両端が引用符でも、別々の語を囲んでいるなら外さない。
+    #[rstest]
+    #[case(r#""master" branch renamed to "main""#)]
+    #[case("'color' option renamed to 'theme'")]
+    fn test_clean_message_keeps_quotes_around_separate_words(#[case] input: &str) {
+        assert_eq!(AiService::clean_message(input), input);
+    }
+
+    /// 全体を囲む引用符は、内側に引用符やアポストロフィがあっても外す。
+    #[rstest]
+    #[case(r#""feat: add "dark" theme""#, r#"feat: add "dark" theme"#)]
+    #[case(
+        r#""feat: 設定"theme"と"color"を追加""#,
+        r#"feat: 設定"theme"と"color"を追加"#
+    )]
+    #[case(r#"""feat: scope"""#, "feat: scope")]
+    #[case("'fix: don't crash'", "fix: don't crash")]
+    #[case("'fix: can't and won't fail'", "fix: can't and won't fail")]
+    fn test_clean_message_unwraps_quotes_around_the_whole_message(
+        #[case] input: &str,
+        #[case] expected: &str,
+    ) {
+        assert_eq!(AiService::clean_message(input), expected);
+    }
+
     /// 実際の整形経路(clean_message)でも、復唱された空のタグ対を本文と取り違えない。
     /// 全体が `<commit>` で始まり `</commit>` で終わる応答は「全体を包む 1 組」の判定に
     /// 先に入るので、その経路も通す。
@@ -2308,6 +2430,12 @@ mod tests {
     )]
     // 全角括弧は日本語の注釈で非対称に使われるため打ち切り扱いしない
     #[case("docs: 調査結果（端末3912 の PC 側オーディオデバイス不安定", false)]
+    // 日本語: 「こと」「もの」は助詞ではなく名詞
+    #[case("docs: 変更前に確認すること", false)]
+    #[case("test: 境界値を確かめるもの", false)]
+    #[case("docs: 報告で使う言葉の決めごと", false)]
+    // 名詞に付く「ごと」は、「ごとに分ける」のように続きがある
+    #[case("feat: キャッシュをリポジトリごと", true)]
     // 英語: 前置詞・接続詞の直後で切れている
     #[case("feat: add mise support for", true)]
     #[case("fix: resolve race condition in the", true)]
@@ -2315,6 +2443,18 @@ mod tests {
     // 英語: 正常な件名
     #[case("feat: add mise support for tool versions", false)]
     #[case("fix: resolve race condition in state file", false)]
+    // 前置詞と同じ綴りで終わっていても、語句として完結している
+    #[case("fix: keep users logged in", false)]
+    #[case("feat: redirect to the dashboard after sign in", false)]
+    #[case("feat(query): support GROUP BY", false)]
+    #[case("feat(parser): add the keyword 'in'", false)]
+    #[case("fix: don't use 'in'", false)]
+    #[case("fix(ui): change the label to \"Powered by\"", false)]
+    #[case("feat: Add Support For", true)]
+    #[case("fix: store the log in the", true)]
+    // コロンや、開く側の無い引用符で終わるものは、完結した語句ではない
+    #[case("Authentication required. Please visit the URL to log in:", true)]
+    #[case("feat: add support for\"", true)]
     // Conventional Commits の scope が閉じずに切れている
     #[case("feat(mise", true)]
     #[case("feat(mise): ツールバージョン固定を追加", false)]
@@ -2322,6 +2462,8 @@ mod tests {
     // 開き数を超えて閉じているだけの件名も打ち切りではない
     #[case("feat(api): add endpoint", false)]
     #[case("fix: handle the closing paren )", false)]
+    #[case("fix(parser): report an unmatched \"(\"", false)]
+    #[case("fix(parser): report an unmatched '(' (line 3", true)]
     // 絵文字プレフィックス(prefix_type = "emoji")でも日本語の助詞判定は効く
     #[case("✨ 新機能を追加", false)]
     #[case("✨ 新機能を", true)]
@@ -2376,6 +2518,11 @@ mod tests {
     #[case("Feat: 追加 Docs: 更新", true)]
     // 同じ type が 2 回現れる連結も検出する
     #[case("revert: 取り消し revert: 再度取り消し", true)]
+    // `revert:` の直後に続く種別は、取り消すコミットの件名(Conventional Commits の定型)
+    #[case("revert: feat(api): add login endpoint", false)]
+    #[case("revert(api)!: feat!: ログインを追加", false)]
+    #[case("revert: revert: feat: ログインを追加", false)]
+    #[case("revert: feat: ログインを追加 fix: 誤字を修正", true)]
     // 標準 type 以外のプレフィックス様式は数えない(bracket / colon 形式の複数連結は
     // この判定の対象外。Conventional 以外の様式では誤検出を避けることを優先する)
     #[case("[Add] 機能追加 [Fix] 不具合修正", false)]
@@ -2703,6 +2850,20 @@ mod tests {
         // Codex は "Codex API request failed" を返す
         let error = AiService::extract_error(stderr, &AiProvider::Codex);
         assert_eq!(error, "Codex API request failed");
+    }
+
+    #[rstest]
+    #[case(
+        "Starting session\n  error: unexpected argument '--foo'\nUsage: grok [OPTIONS]",
+        "error: unexpected argument '--foo'"
+    )]
+    #[case("\nYou need to login\nRun `grok login`", "You need to login")]
+    #[case(" \n", "Grok CLI request failed")]
+    fn test_extract_error_grok(#[case] stderr: &str, #[case] expected: &str) {
+        assert_eq!(
+            AiService::extract_error(stderr, &AiProvider::Grok),
+            expected
+        );
     }
 
     // ============================================================
@@ -6244,6 +6405,45 @@ mod tests {
         assert!(
             AiService::should_record_failure(&AppError::NoAiProviderInstalled),
             "その他のエラーも従来どおりクールダウンに入れる"
+        );
+    }
+
+    /// 起動の失敗は、差分が大きすぎたときだけクールダウンに入れないこと
+    ///
+    /// Linux は引数 1 つの上限が 128 KiB で、事前の検査 (512 KiB) を通る大きさでも
+    /// 起動時に E2BIG になる。
+    #[rstest]
+    #[case(
+        AiProvider::Antigravity,
+        std::io::ErrorKind::ArgumentListTooLong,
+        false,
+        "exceeds the OS length limit"
+    )]
+    // ほかの CLI は差分を引数に載せないので、原因は設定した引数や環境変数の側にある
+    #[case(
+        AiProvider::Codex,
+        std::io::ErrorKind::ArgumentListTooLong,
+        true,
+        "argument list too long"
+    )]
+    #[case(
+        AiProvider::Antigravity,
+        std::io::ErrorKind::NotFound,
+        true,
+        "Antigravity CLI not found"
+    )]
+    fn test_spawn_error_cools_down_unless_the_prompt_is_too_long(
+        #[case] provider: AiProvider,
+        #[case] kind: std::io::ErrorKind,
+        #[case] cools_down: bool,
+        #[case] expected: &str,
+    ) {
+        let error = AiService::spawn_error(&provider, &std::io::Error::from(kind));
+        assert!(error.to_string().contains(expected), "{error}");
+        assert_eq!(
+            AiService::should_record_failure(&error),
+            cools_down,
+            "{error}"
         );
     }
 

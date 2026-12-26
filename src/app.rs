@@ -6,7 +6,7 @@ use regex::Regex;
 
 use crate::ai::{AiProvider, AiService};
 use crate::cli::Cli;
-use crate::config::{Config, PrefixRuleConfig, PrefixScriptConfig};
+use crate::config::{Config, PrefixRuleConfig, PrefixScriptConfig, specified_language};
 use crate::devlog::{DevLog, Invocation, Repository, RunResult};
 use crate::error::AppError;
 use crate::git::{GitService, ScriptResult};
@@ -115,16 +115,16 @@ impl App {
         }
 
         // CLIで言語が指定されていれば上書き
-        if let Some(ref lang) = cli.language {
-            ai.set_language(lang.clone());
+        if let Some(lang) = specified_language(cli.language.clone()) {
+            ai.set_language(lang);
         }
 
         // CLIでプロバイダーが指定されていれば上書き
         if let Some(ref provider_name) = cli.provider {
             let provider = AiProvider::from_str(provider_name).ok_or_else(|| {
                 AppError::InvalidArgument(format!(
-                    "Unknown provider '{}'. Valid providers: antigravity (alias: agy, gemini), codex, claude, opencode, grok, apple-intelligence, openai-api, claude-api",
-                    provider_name
+                    "Unknown provider '{provider_name}'. Valid providers: {}",
+                    AiProvider::VALID_NAMES
                 ))
             })?;
             ai.set_provider_override(provider);
@@ -381,43 +381,55 @@ impl App {
                     }
                 };
                 let result =
-                    self.git
-                        .run_prefix_script(&script_config.script, remote_url, branch_name);
+                    match self
+                        .git
+                        .run_prefix_script(&script_config.script, remote_url, branch_name)
+                    {
+                        Ok(result) => result,
+                        Err(reason) => {
+                            // 設定したスクリプトが動かなければ、付くはずの prefix が付かない。
+                            // 不正な url_pattern と同じく、進捗を出さないモードでも理由を知らせる。
+                            eprintln!(
+                                "{}",
+                                format!(
+                                    "警告: prefix_script '{}' の実行に失敗しました: {}",
+                                    script_config.script, reason
+                                )
+                                .yellow()
+                            );
+                            continue;
+                        }
+                    };
 
                 // スクリプト実行結果を出力
                 if !silent {
                     match &result {
-                        Some(ScriptResult::Prefix(prefix)) => {
+                        ScriptResult::Prefix(prefix) => {
                             println!("{}", format!("  → prefix: {:?}", prefix.trim()).green());
                         }
-                        Some(ScriptResult::Empty) => {
+                        ScriptResult::Empty => {
                             println!(
                                 "{}",
                                 "  → prefix: (empty, no prefix will be added)".yellow()
                             );
                         }
-                        Some(ScriptResult::Failed) => {
+                        ScriptResult::Failed => {
                             println!(
                                 "{}",
                                 "  → script exited with non-zero status (exit 1), using AI-generated message".yellow()
                             );
                         }
-                        None => {
-                            println!("{}", "  → script execution failed".red());
-                        }
                     }
                 }
 
-                if let Some(r) = result {
-                    let mode = resolve_script_result(r);
-                    if !silent && let PrefixMode::Rule(ref pt) = mode {
-                        println!(
-                            "{}",
-                            format!("  → interpreted as prefix_type: {}", pt).cyan()
-                        );
-                    }
-                    return Some(mode);
+                let mode = resolve_script_result(result);
+                if !silent && let PrefixMode::Rule(ref pt) = mode {
+                    println!(
+                        "{}",
+                        format!("  → interpreted as prefix_type: {}", pt).cyan()
+                    );
                 }
+                return Some(mode);
             }
         }
         None

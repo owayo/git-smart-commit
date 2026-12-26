@@ -27,9 +27,22 @@ git-sc supports hierarchical configuration with project-level overrides:
 | `~/.config/git-sc/config.toml` | Global | User-wide default settings |
 | `.git-sc` | Project | Repository-specific overrides (in repo root) |
 
-Project settings override global settings. Fields not specified in project config inherit from global config. You can specify only the fields you want to override — partial `[models]` sections are supported.
+Project settings override global settings. Fields not specified in project config inherit from global config. You can specify only the fields you want to override — partial `[models]` sections are supported. These settings work differently:
 
-Syntax errors, wrong value types, and invalid enum values produce a warning on stderr with the file path and, when available, the line and column. Settings and parser messages are omitted because either can contain credentials. Invalid global configuration falls back to defaults; invalid project configuration falls back to global settings. Neither file is rewritten.
+- If a global `prefix_rules` entry matches the remote URL, `prefix_type` in `.git-sc` is not used. To change the format there, write `prefix_rules` in `.git-sc` too; it replaces the global list.
+- An empty array for `providers`, `prefix_rules`, or `prefix_scripts` counts as not specified, so it cannot clear the global value.
+- `[api_keys]` and `api_keys_file` belong in the global file only. In `.git-sc`, they stop the run with an error.
+
+If a file has a syntax error, a wrong value type, or an unknown `ai_usage.window`, git-sc ignores the whole file and warns on stderr with the file path and, when available, the line and column. Settings and parser messages are omitted because either can contain credentials. Without the global file, defaults apply; without the project file, global settings apply. Neither file is rewritten.
+
+These wrong values affect only their own setting:
+
+- `prefix_type`: skipped, with a warning that shows the value and the valid ones.
+- A provider name in `providers`: the step is skipped, with a warning even under `--quiet`. If no usable name is left, the default chain runs.
+- `dev_log.content`: treated as `metadata`, without a warning.
+- `codex_reasoning_effort`: passed to Codex unchecked.
+
+If a configuration file exists but cannot be read (a broken symlink, no permission), git-sc stops with an error instead of running with defaults.
 
 ## Example Configuration
 
@@ -72,18 +85,20 @@ opencode = "opencode/big-pickle"
 grok = ""
 ```
 
+Write top-level keys such as `providers`, `prefix_type`, and `auto_push` above the first `[table]`. In TOML, a key written after `[models]` belongs to that table, so git-sc ignores it without a warning.
+
 ## Configuration Options
 
 | Option | Description | Default |
 |--------|-------------|---------|
-| `providers` | Provider fallback chain — each entry is a provider name string **or** a `{provider, model, effort, command, env, name}` table (see "Advanced: Provider Fallback Chain" below; `antigravity` recommended, `gemini` accepted as an alias) | `["opencode", "grok", "antigravity", "codex", "claude", "apple-intelligence"]` (`apple-intelligence` only on macOS builds with the `apple-ai` feature) |
-| `language` | Commit message language | `"Japanese"` |
+| `providers` | Provider fallback chain — each entry is a provider name string **or** a table with per-step settings such as `model` and `env` (see "Advanced: Provider Fallback Chain" below; `antigravity` recommended, `gemini` accepted as an alias) | `["opencode", "grok", "antigravity", "codex", "claude", "apple-intelligence"]` (`apple-intelligence` only on macOS builds with the `apple-ai` feature) |
+| `language` | Commit message language. A blank value counts as not specified | `"Japanese"` |
 | `prefix_type` | Commit prefix format | Auto-detect |
 | `auto_push` | Auto-push after commit | `false` |
 | `codex_reasoning_effort` | Codex `-c model_reasoning_effort` value (`low`, `medium`, `high`, `xhigh`, or `""` to omit) | `"low"` |
 | `models.*` | Model for each provider | See config |
 | `provider_cooldown_minutes` | Failed provider cooldown; extremely large values are treated as effectively indefinite | `60` |
-| `provider_timeout_seconds` | Deadline per provider call, including transfer of the prompt and response | `60` |
+| `provider_timeout_seconds` | Deadline per provider call, including transfer of the prompt and response. `0` does not mean unlimited: every call fails at once | `60` |
 | `prefix_rules` | URL-based prefix format | `[]` |
 | `prefix_scripts` | External prefix scripts | `[]` |
 | `ai_usage` | Residual quota gate via the `ai-usage` CLI (see "Residual Quota Gate") | disabled |
@@ -104,7 +119,7 @@ Cooldown state is shared by every repository (`~/.config/git-sc/.providers-state
 | `openai-api` | `api_keys.openai` | `OPENAI_API_KEY` | `models.openai_api` (`gpt-6-luna`) | `openai_api_effort` |
 | `claude-api` | `api_keys.claude` | `ANTHROPIC_API_KEY` | `models.claude_api` (`claude-haiku-5-5`) | `claude_api_effort` |
 
-Add this configuration to `~/.config/git-sc/config.toml` to try the OpenAI API first, then fall back to the Claude API.
+Set these values in `~/.config/git-sc/config.toml` to try the OpenAI API first, then fall back to the Claude API. A file created by `git-sc init` already contains `providers`, both effort settings, and `[models]`. Change those values instead of appending the example: a repeated key is a syntax error, so git-sc would ignore the whole file and run the default chain, which starts with OpenCode.
 
 ```toml
 providers = ["openai-api", "claude-api"]
@@ -168,11 +183,13 @@ Per-step fields:
 
 | Field | Description |
 |-------|-------------|
-| `provider` | Required. Provider type that decides the CLI argument convention (`codex`, `antigravity`, `claude`, `opencode`, `grok`, `apple-intelligence`; `gemini`/`agy` accepted as aliases). |
+| `provider` | Required. Provider type that decides how git-sc calls it (`codex`, `antigravity`, `claude`, `opencode`, `grok`, `apple-intelligence`, `openai-api`, `claude-api`; `gemini`/`agy` accepted as aliases). |
 | `model` | Optional. Model for this step. If omitted, falls back to `[models].<provider>`, then the CLI's own default. |
+| `effort` | Optional. Reasoning effort for `openai-api` and `claude-api`. Other providers ignore it; for Codex, set the top-level `codex_reasoning_effort`. |
 | `command` | Optional. Executable (and fixed args) to run instead of the provider's default binary — e.g. a wrapper script. `~` is expanded. The provider's standard arguments (`--disable hooks` etc. for codex) are still applied. |
 | `env` | Optional. Environment variables set explicitly via `Command::env()` when launching this step. `~` in values is expanded; the key must be a valid POSIX name. Dynamic-loader / interpreter pre-load keys (`LD_PRELOAD`, `DYLD_INSERT_LIBRARIES`, `NODE_OPTIONS`, `PYTHONPATH` etc.) are rejected case-insensitively with a config error to prevent code-injection via project-level `.git-sc`. |
 | `name` | Optional. Identifier used for the cooldown key and log label. If omitted, it is derived deterministically from provider + model + env + command. |
+| `ai_usage_profile`, `ai_usage_group` | Optional. The `ai-usage` account this step belongs to (see "Residual Quota Gate"). |
 
 **Account switching (recommended: `env`).** Codex and Claude Code pick their account/credentials from `CODEX_HOME` / `CLAUDE_CONFIG_DIR`. Setting these per step via `env` lets you fall back across accounts, each with its own quota. git-sc applies them with an explicit `Command::env()` override, so the launched CLI is **not** affected by whatever `CODEX_HOME` / `CLAUDE_CONFIG_DIR` happens to be exported in the shell that runs git-sc. A wrapper script via `command` works too, but `env` is preferred because it is explicit and its keys are shown in `--debug`; values are hidden because they may contain credentials. The AI prompt is still shown in full and can contain the staged diff.
 
@@ -195,7 +212,7 @@ When you select `conventional`, git-sc checks for an English type followed by a 
 
 ## Prefix Rules
 
-Specify commit format by remote URL:
+Specify commit format by the URL of the `origin` remote:
 
 ```toml
 [[prefix_rules]]
@@ -215,13 +232,17 @@ url_pattern = "^https://gitlab\\.example\\.com/"
 script = "/path/to/prefix-generate.py"
 ```
 
+The script receives the URL of the `origin` remote as its first argument and the branch name as its second. Without an `origin` remote, or on a detached `HEAD`, scripts do not run. A leading `~` in `script` is expanded.
+
 If a prefix script returns a valid `prefix_type` name (e.g. `conventional`, `bracket`, `emoji`, etc.) instead of a literal prefix string, git-sc interprets it as a Rule mode. This allows scripts to dynamically select the commit format based on branch name or remote URL.
 
-For literal prefix strings, trailing line endings (`\n`/`\r\n`) from common script output such as `echo` are removed, while intentional trailing spaces are preserved.
+A literal prefix string takes the place of the type: a script that returns `JIRA-1 ` gives `JIRA-1 add login`, without `feat:`. Trailing line endings (`\n`/`\r\n`) from common script output such as `echo` are removed, while intentional trailing spaces are preserved.
 
 If a prefix script returns empty output (exit `0` with no text), git-sc keeps the generated message as-is, except it removes a leading Conventional Commit type prefix (for example `feat:`, `fix(scope):`, `feat!:`) when present.
 
-If a prefix script exits with code `1`, git-sc keeps the AI-generated message without adding a prefix. Other non-zero exit codes are treated as script execution failures, so git-sc falls back to the next matching prefix script, prefix rule, configured `prefix_type`, or auto detection.
+If a prefix script exits with code `1`, git-sc keeps the AI-generated message without adding a prefix.
+
+If a script cannot be started or exits with any other non-zero code, git-sc treats it as an execution failure and falls back to the next matching prefix script, prefix rule, configured `prefix_type`, or auto detection. A warning with the script path and the reason goes to stderr, even with `--quiet` or `--generate-for`.
 
 For project-level `.git-sc`, relative `script` paths are resolved from the Git repository root, and the script runs with the Git root as its working directory.
 
@@ -240,7 +261,9 @@ Enable auto-push in your config file:
 auto_push = true
 ```
 
-When enabled, `git-sc` will run `git push` after a successful commit or squash.
+When enabled, `git-sc` runs `git push` without options after a successful commit or squash, but not after `--amend` or `--reword`.
+
+If the push fails, the commit stays and git-sc exits with status 1. For example, it fails on a branch without an upstream (unless `push.autoSetupRemote` is set), and after `--squash` folds commits you have already pushed. In the second case, check the result and run `git push --force-with-lease` yourself.
 
 ## Residual Quota Gate (`ai-usage`)
 
@@ -270,6 +293,8 @@ provider = "antigravity"
 ai_usage_group = "Claude&GPT"      # case-insensitive match on `group_label`
 ```
 
+`[[providers]]` is another way to write `providers = [...]`. Use only one of the two in a file: with both, the whole file is ignored as a syntax error.
+
 `ai_usage_group` exists because one account's quota can be split per model family — Antigravity reports separate `Gemini` and `Claude&GPT` pools that run out independently. Without `ai_usage_profile`, git-sc judges the step against the least-used account for that provider; note this only affects the *decision*, since the account a step actually runs as is decided by its `env`. Set both if you want the gate and the execution to agree.
 
 Failure handling is deliberately asymmetric: if the command cannot be run, times out, or returns unparseable output, the chain is left as-is and the commit proceeds, because a broken helper must never block a commit. But if the usage data is read successfully and *every* step is over the threshold, git-sc stops with an error rather than falling back to the default chain — falling back would call the very providers the gate just refused.
@@ -287,6 +312,7 @@ enabled = true
 content = "metadata"   # metadata | full
 retention_days = 14
 max_total_mb = 500
+# dir = "~/git-sc-logs"  # default: "logs"; a relative path starts from ~/.config/git-sc
 ```
 
 Each run writes one JSON file to `~/.config/git-sc/logs/YYYY-MM-DD/`, containing the prompt digest and diff statistics, every provider attempt (raw response before cleanup, model, duration, quality findings, and whether it was accepted, retried, or fell through), and the outcome — including the commit hash when one was made. Files are written to a temporary name and renamed into place, so concurrent `git-sc` runs never interleave, and partially written records never appear as finished ones.
@@ -305,8 +331,13 @@ find ~/.config/git-sc/logs -name '*.json' | xargs jq -r \
   '.attempts[] | select(.findings | length > 0) | "\(.provider)\t\(.findings[0])"' | sort | uniq -c
 ```
 
-**Privacy.** `content = "metadata"` (the default) keeps prompt statistics and a digest but not the prompt itself, and drops provider stderr as well — Codex echoes the prompt there, so keeping it would put your diff in the log by another route. `content = "full"` stores the exact prompt, which means your staged diff is written to disk in plain text. Raw provider responses are kept at both levels, since a cleaned-up message alone is not enough to diagnose a bad generation. Environment overrides are recorded by name only, never by value. Logs are created mode `0600` inside `0700` directories, are removed after `retention_days`, and are trimmed oldest-first once they exceed `max_total_mb`. Cleanup runs at most once a day. If a log cannot be written, `git-sc` prints one warning (suppressed under `--quiet`) and commits anyway.
+**What the logs contain**
+
+- The default `content = "metadata"` keeps prompt statistics and a digest. It omits the prompt and provider stderr. With `content = "full"`, the prompt and an excerpt of stderr are also saved, so your staged diff is stored in plain text.
+- Both levels record raw responses and failure reasons. When selecting a Codex failure reason, git-sc excludes lines in stderr that match lines in the submitted prompt. Responses and diagnostics can still contain sensitive information. Environment overrides are recorded by name only.
+
+Log files use mode `0600`. New directories use `0700`, and existing directories keep their permissions. At most once a day, git-sc removes logs older than `retention_days`, then removes the oldest remaining files until the total fits `max_total_mb`. If writing a log fails, git-sc warns unless `--quiet` is set and continues with the commit.
 
 This setting is global-only on purpose: a cloned repository's `.git-sc` must not be able to turn on logging or choose where your code gets written. A project-level `[dev_log]` is ignored with a warning.
 
-Cleanup only considers git-sc record names (`<timestamp>-<pid>-<counter>.json` and stale `.<same-id>.tmp`) directly inside `YYYY-MM-DD` directories. Other files and directories are preserved, and symlinks inside the log directory are not followed or removed.
+Cleanup only considers git-sc record names (`<timestamp>-<pid>-<counter>.json` and stale `.<same-id>.tmp`) directly inside `YYYY-MM-DD` directories. The scan preserves unrelated files and directories and skips symlinks. Cleanup recreates its own `.cleanup-stamp` marker. If that path is a symlink, git-sc replaces the link with a regular file and leaves its target intact.

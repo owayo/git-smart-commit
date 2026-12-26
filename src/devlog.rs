@@ -12,7 +12,7 @@
 //!   足すより、実行ごとにファイルを分ける方が単純で確実。解析側は
 //!   `find … -name '*.json' | xargs jq -c .` で JSONL 化できる。
 //! - **一時ファイル + rename で公開する**。途中終了しても、書きかけのファイルが
-//!   完成品として解析対象に混ざらない。`State::save` と同じ手口。
+//!   完成品として解析対象に混ざらない。`State::save_to_path` と同じ手口。
 //! - **fail-open**。ログが書けなくてもコミットは絶対に止めない。
 //! - **生応答を clean 前に残す**。`<test>fix: x</test>` と `fix: x` は整形後に
 //!   同じ文字列になるため、事故の再現には生応答が要る。
@@ -281,12 +281,20 @@ impl DevLog {
     /// 既定値は設定ファイルと同じ `Config::config_dir()` から導く。macOS の
     /// `dirs::config_dir()` は `~/Library/Application Support` を返すため、
     /// そちらを使うと設定ファイルとログの置き場所が食い違う。
+    ///
+    /// 相対パスも同じ場所を基準にする(`api_keys_file` と同じ規則)。作業ディレクトリを
+    /// 基準にすると、差分を含みうるログが対象リポジトリの中にでき、`--all` でコミットされる。
     fn resolve_dir(dev_log: &DevLogConfig) -> Option<PathBuf> {
-        match &dev_log.dir {
+        let dir = match &dev_log.dir {
             Some(dir) if !dir.trim().is_empty() => {
-                Some(PathBuf::from(shellexpand::tilde(dir).into_owned()))
+                PathBuf::from(shellexpand::tilde(dir).into_owned())
             }
-            _ => Config::config_dir().map(|base| base.join("logs")),
+            _ => PathBuf::from("logs"),
+        };
+        match Config::config_dir() {
+            // 絶対パスへの `join` は、その絶対パスをそのまま返す
+            Some(base) => Some(base.join(dir)),
+            None => dir.is_absolute().then_some(dir),
         }
     }
 
@@ -458,7 +466,8 @@ impl DevLog {
             return Ok(());
         }
         let stamp = self.dir.join(".cleanup-stamp");
-        if let Ok(metadata) = fs::metadata(&stamp)
+        if let Ok(metadata) = fs::symlink_metadata(&stamp)
+            && metadata.is_file()
             && let Ok(modified) = metadata.modified()
             && let Ok(elapsed) = modified.elapsed()
             && elapsed.as_secs() < CLEANUP_INTERVAL_SECS
@@ -499,7 +508,10 @@ impl DevLog {
             }
         }
 
-        let _ = fs::write(&stamp, b"");
+        // 上書きだと、リンクが置かれていたときにリンク先のファイルを空にしてしまう。
+        // 消してから新しく作る。同時に掃除したプロセスが先に作っていれば、それで足りる。
+        let _ = fs::remove_file(&stamp);
+        let _ = fs::File::create_new(&stamp);
         Ok(())
     }
 
@@ -638,21 +650,21 @@ fn is_log_record_name(name: &str) -> bool {
 }
 
 /// ディレクトリを作る。Unix では所有者だけがたどれるようにする
+///
+/// 権限を絞るのは新しく作る階層だけにする。出力先には既存のディレクトリも指定できるので、
+/// その権限を変えると、同じ場所を使うほかの利用者やプログラムが読めなくなる。
 fn create_dir_private(path: &Path) -> Result<(), String> {
-    if path.exists() {
-        return Ok(());
-    }
-    fs::create_dir_all(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        // ログ本体は 0600 だが、ディレクトリ名(リポジトリ名を含みうる)も隠す
-        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
-        if let Some(parent) = path.parent() {
-            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
-        }
+        use std::os::unix::fs::DirBuilderExt;
+        // ログ本体は 0600 だが、実行した日時が分かるファイル名の一覧も見せない
+        builder.mode(0o700);
     }
-    Ok(())
+    builder
+        .create(path)
+        .map_err(|e| format!("{}: {e}", path.display()))
 }
 
 /// 内容の同一性を見るためのダイジェスト
@@ -943,6 +955,73 @@ mod tests {
         let path = single_log_path(dir.path());
         let mode = fs::metadata(&path).unwrap().permissions().mode();
         assert_eq!(mode & 0o077, 0, "group/other から読める: {:o}", mode);
+    }
+
+    /// 相対パスの出力先は、作業ディレクトリではなく設定ファイルの場所を基準にする。
+    ///
+    /// 作業ディレクトリを基準にすると、差分を含みうるログが対象リポジトリの中にでき、
+    /// `--all` でそのままコミットされる。
+    #[test]
+    fn test_relative_dir_is_resolved_from_config_dir() {
+        let config = DevLogConfig {
+            dir: Some("my-logs".to_string()),
+            ..DevLogConfig::default()
+        };
+        assert_eq!(
+            DevLog::resolve_dir(&config),
+            Config::config_dir().map(|base| base.join("my-logs"))
+        );
+    }
+
+    /// 新しく作る階層だけを所有者専用にし、元からあるディレクトリの権限は変えない。
+    #[cfg(unix)]
+    #[test]
+    fn test_only_new_directories_are_made_private() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        let shared = tempfile::TempDir::new().unwrap();
+        fs::set_permissions(shared.path(), fs::Permissions::from_mode(0o755)).unwrap();
+
+        for (dir, is_new) in [
+            (shared.path().to_path_buf(), false),
+            (shared.path().join("nested/logs"), true),
+        ] {
+            let log = DevLog::from_config(&enabled_config(&dir, "metadata"), true).unwrap();
+            finish_with_prompt(&log, "prompt");
+
+            assert_eq!(mode(shared.path()), 0o755);
+            if is_new {
+                assert_eq!(mode(&shared.path().join("nested")), 0o700);
+                assert_eq!(mode(&dir), 0o700);
+            }
+            let day_dir = single_log_path(&dir).parent().unwrap().to_path_buf();
+            assert_eq!(mode(&day_dir), 0o700);
+            // 次の確認で同じ場所を走査しないよう、作ったログを片付ける
+            fs::remove_dir_all(&day_dir).unwrap();
+        }
+    }
+
+    /// 掃除の時刻を残すときに、リンク先のファイルを空にしない。
+    #[cfg(unix)]
+    #[test]
+    fn test_cleanup_stamp_is_not_written_through_a_symlink() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let outside = tempfile::TempDir::new().unwrap();
+        let external = outside.path().join("valuable.txt");
+        fs::write(&external, "keep this data").unwrap();
+        set_modified_days_ago(&external, 3);
+        let stamp = dir.path().join(".cleanup-stamp");
+        std::os::unix::fs::symlink(&external, &stamp).unwrap();
+
+        let log = DevLog::from_config(&enabled_config(dir.path(), "metadata"), true).unwrap();
+        finish_with_prompt(&log, "prompt");
+
+        assert_eq!(fs::read_to_string(&external).unwrap(), "keep this data");
+        assert!(
+            fs::symlink_metadata(&stamp).unwrap().is_file(),
+            "リンクが残り、掃除の時刻を記録できていない"
+        );
     }
 
     #[test]

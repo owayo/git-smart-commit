@@ -1065,6 +1065,36 @@ cat reply.txt
     assert!(args.contains("--max-turns\n1\n--output-format\njson\n"));
 }
 
+/// 応答が `<test>…</test>` のように種別の名前のタグで囲まれていたら、種別を件名へ戻す。
+///
+/// タグを外すだけでは種別が失われる。Conventional Commits を使わない設定では足さない。
+#[rstest::rstest]
+#[case("conventional", "test: 入力の境界値を確認\n")]
+#[case("none", "入力の境界値を確認\n")]
+#[cfg(unix)]
+fn test_type_used_as_the_tag_becomes_the_prefix(#[case] prefix_type: &str, #[case] message: &str) {
+    let dir = setup_git_repo_with_commit();
+    let reply = dir.path().join("reply.sh");
+    std::fs::write(&reply, "echo '<test>入力の境界値を確認</test>'\n").unwrap();
+    std::fs::write(
+        dir.path().join(".git-sc"),
+        format!(
+            "prefix_type = {prefix_type:?}\n\
+             providers = [{{ provider = \"opencode\", command = [\"sh\", {reply:?}] }}]\n"
+        ),
+    )
+    .unwrap();
+
+    git_sc!()
+        .args(["--generate-for", "HEAD"])
+        .env("HOME", dir.path())
+        .env("XDG_CONFIG_HOME", dir.path())
+        .current_dir(dir.path())
+        .assert()
+        .success()
+        .stdout(message.to_string());
+}
+
 #[rstest::rstest]
 #[case(r#"{"type":"result","subtype":"success","is_error":true,"result":"API request failed"}"#)]
 #[case(r#"{"type":"result","subtype":"error_during_execution","is_error":false,"errors":["Request failed"]}"#)]
@@ -1171,8 +1201,12 @@ fn test_short_cooldown_in_one_repo_keeps_other_repos_cooldowns() {
 /// 生成中に履歴が動いたら、相対指定の再解決で別コミットを書き換えず中止する。
 #[test]
 #[cfg(unix)]
-fn test_reword_aborts_when_head_moves_during_generation() {
-    for target in ["HEAD", "HEAD~1"] {
+fn test_message_rewrite_aborts_when_head_moves_during_generation() {
+    for target in [
+        &["--reword", "HEAD"][..],
+        &["--reword", "HEAD~1"],
+        &["--amend"],
+    ] {
         let dir = setup_git_repo_with_commit();
         commit_change(&dir, "second\n", "second commit");
         let path = setup_fake_opencode_path(&dir);
@@ -1190,7 +1224,8 @@ fn test_reword_aborts_when_head_moves_during_generation() {
         .unwrap();
 
         git_sc!()
-            .args(["--quiet", "--reword", target, "--yes"])
+            .args(["--quiet", "--yes"])
+            .args(target)
             .env("PATH", path)
             .env("HOME", dir.path())
             .env("XDG_CONFIG_HOME", dir.path())
@@ -1209,7 +1244,7 @@ fn test_reword_aborts_when_head_moves_during_generation() {
         assert_eq!(
             String::from_utf8(log.stdout).unwrap(),
             "unrelated work\nsecond commit\ninitial commit\n",
-            "{target}: 生成済みメッセージで別のコミットを書き換えてはいけない"
+            "{target:?}: 生成済みメッセージで別のコミットを書き換えてはいけない"
         );
     }
 }
@@ -2840,6 +2875,45 @@ fn test_quiet_with_debug_keeps_debug_output_on_stdout() {
         .stdout(predicate::str::contains("Generated commit message").not());
 }
 
+/// 入力をそのまま標準エラーに出した後、失敗または空の応答で終わる Codex を再現する。
+#[cfg(unix)]
+#[rstest::rstest]
+#[case::failed(1, "", "Codex API request failed")]
+#[case::empty(0, "", "returned an empty response")]
+#[case::diagnostic(1, "connection closed", "connection closed")]
+fn test_codex_prompt_echo_is_not_a_failure_reason(
+    #[case] status: i32,
+    #[case] diagnostic: &str,
+    #[case] expected: &str,
+) {
+    let dir = setup_git_repo_with_commit();
+    let config = enable_dev_log_with_opencode(dir.path());
+    let path = setup_fake_codex_path(&dir);
+    std::fs::write(
+        dir.path().join("fake-bin/codex"),
+        format!("#!/bin/sh\ncat >&2\necho '{diagnostic}' >&2\nexit {status}\n"),
+    )
+    .unwrap();
+    stage_change(&dir, "# Test\r\nerror: private-diff-marker\r\n");
+
+    git_sc!()
+        .args(["--quiet", "--dry-run", "--provider", "codex"])
+        .env("PATH", path)
+        .env("HOME", dir.path())
+        .current_dir(dir.path())
+        .assert()
+        .failure()
+        .stdout("")
+        .stderr(predicate::str::contains(expected))
+        .stderr(predicate::str::contains("private-diff-marker").not());
+
+    let log = read_single_dev_log(&config);
+    assert!(!log.to_string().contains("private-diff-marker"));
+    for error in [&log["attempts"][0]["error"], &log["result"]["error"]] {
+        assert!(error.as_str().unwrap().contains(expected), "{error}");
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn test_codex_provider_uses_output_file_not_transcript_stdout() {
@@ -4457,4 +4531,677 @@ fn test_reword_keeps_hash_prefixed_subject_on_every_path() {
         String::from_utf8(log.stdout).unwrap(),
         "#123 quiet integration test\n#123 quiet integration test\n"
     );
+}
+
+// ============================================================
+// リポジトリはあるのに git が開けないとき
+// ============================================================
+
+/// git が開くのを拒否したリポジトリを、リポジトリの外と同じ「無言の exit 0」にしない。
+///
+/// 終了コードはどちらも 128 なので、区別しないと `-a -y` を実行しても何もコミットされず、
+/// 理由も表示されない。hook からの実行では、成功したように見えてしまう。
+/// Git が壊れた内側のリポジトリを飛び越えても、外側の設定や履歴を使わない。
+#[rstest::rstest]
+#[case::outer_config(true)]
+#[case::no_config(false)]
+fn test_broken_nested_repository_does_not_commit_in_parent(#[case] outer_config: bool) {
+    let dir = setup_git_repo_with_commit();
+    let parent = dir.path();
+    let head = head_hash(&dir);
+    let nested = parent.join("inner");
+    let cwd = nested.join("sub");
+    std::fs::create_dir_all(&cwd).unwrap();
+    assert!(
+        std::process::Command::new("git")
+            .arg("init")
+            .current_dir(&nested)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    std::fs::write(nested.join(".git/HEAD"), "").unwrap();
+    std::fs::write(cwd.join("inner.txt"), "inner").unwrap();
+    std::fs::write(parent.join("README.md"), "outer").unwrap();
+    if outer_config {
+        // 親の設定を読み込むと別のエラーになる。
+        std::fs::write(parent.join(".git-sc"), "[api_keys]\n").unwrap();
+    }
+    let home = TempDir::new().unwrap();
+    git_sc!()
+        .args(["--all", "--yes", "--quiet", "--provider", "opencode"])
+        .env("HOME", home.path())
+        .env("PATH", setup_fake_opencode_path(&home))
+        .current_dir(&cwd)
+        .assert()
+        .failure()
+        .stdout("")
+        .stderr(predicate::str::contains("リポジトリとして開けません"));
+    assert_eq!(head_hash(&dir), head);
+    assert!(
+        std::process::Command::new("git")
+            .args(["diff", "--cached", "--quiet"])
+            .current_dir(parent)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    assert_eq!(
+        std::fs::read_to_string(parent.join("README.md")).unwrap(),
+        "outer"
+    );
+}
+
+#[rstest::rstest]
+#[case::dubious_ownership("dubious ownership")]
+#[case::broken_config("bad config")]
+// 古い Git は、元のリポジトリを移動した worktree でも同じ文言を出す
+#[case::missing_git_dir("not a git repository: ")]
+// HEAD が壊れたときの git の文言は、リポジトリの外と同じになる
+#[case::empty_head("リポジトリとして開けません")]
+fn test_unusable_repository_is_reported_instead_of_silently_skipped(#[case] reason: &str) {
+    let dir = setup_git_repo_with_commit();
+    std::fs::write(dir.path().join("README.md"), "changed\n").unwrap();
+
+    let mut command = git_sc!();
+    match reason {
+        "bad config" => {
+            let config = dir.path().join(".git/config");
+            let mut contents = std::fs::read_to_string(&config).unwrap();
+            contents.push_str("[core\nbroken");
+            std::fs::write(&config, contents).unwrap();
+        }
+        "dubious ownership" => {
+            // git が自身のテスト用に持つ変数で、所有者が違うリポジトリを再現する。
+            // CI のランナーは safe.directory = * を設定していることがあるため、外側の設定は読ませない。
+            command
+                .env("GIT_TEST_ASSUME_DIFFERENT_OWNER", "1")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", dir.path().join("no-such-gitconfig"));
+        }
+        "リポジトリとして開けません" => {
+            std::fs::write(dir.path().join(".git/HEAD"), "").unwrap();
+        }
+        _ => {
+            command.env("GIT_DIR", dir.path().join("no-such-git-dir"));
+        }
+    }
+
+    command
+        .args(["--all", "--yes", "--quiet"])
+        .env("HOME", dir.path())
+        .current_dir(dir.path())
+        .assert()
+        .failure()
+        .stdout("")
+        .stderr(predicate::str::contains(reason));
+}
+
+/// 開けないリポジトリと取り違えて、リポジトリの外での実行をエラーにしない。
+///
+/// hook はリポジトリかどうかにかかわらず git-sc を呼ぶので、外では何も表示しない。
+#[rstest::rstest]
+#[case::git_directory_without_repository_files(false)]
+// git に見つけさせない設定の先に、正常なリポジトリがある
+#[case::repository_beyond_the_ceiling(true)]
+fn test_outside_of_a_repository_is_skipped_silently(#[case] beyond_ceiling: bool) {
+    let dir = if beyond_ceiling {
+        setup_git_repo_with_commit()
+    } else {
+        let dir = TempDir::new().unwrap();
+        std::fs::create_dir_all(dir.path().join(".git/hooks")).unwrap();
+        dir
+    };
+    let nested = dir.path().join("nested");
+    std::fs::create_dir(&nested).unwrap();
+
+    git_sc!()
+        .args(["--all", "--yes", "--quiet"])
+        .env("HOME", dir.path())
+        .env("GIT_CEILING_DIRECTORIES", dir.path())
+        .current_dir(nested)
+        .assert()
+        .success()
+        .stdout("")
+        .stderr("");
+}
+
+// ============================================================
+// 実行できない prefix スクリプト
+// ============================================================
+
+/// 実行できない prefix スクリプトを、進捗を出さないモードでも黙って飛ばさない。
+///
+/// 飛ばした事実が見えないと、チケット番号などが付かないままコミットされた理由が
+/// 分からない。stdout はフックやスクリプトが読むので、警告は stderr に出す。
+#[rstest::rstest]
+#[cfg(unix)]
+fn test_prefix_script_failure_is_reported_without_progress_output(
+    #[values(None, Some("#!/bin/sh\nexit 2\n"))] script_body: Option<&str>,
+    #[values(true, false)] generate_for: bool,
+) {
+    let dir = setup_git_repo_with_commit();
+    let path = setup_fake_opencode_path(&dir);
+    let remote = std::process::Command::new("git")
+        .args(["remote", "add", "origin", "https://example.com/demo.git"])
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert!(remote.status.success());
+
+    let script_path = dir.path().join("prefix.sh");
+    let reason = match script_body {
+        Some(body) => {
+            std::fs::write(&script_path, body).unwrap();
+            std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            "exit status: 2"
+        }
+        None => "os error 2",
+    };
+    std::fs::write(
+        dir.path().join(".git-sc"),
+        format!(
+            "[[prefix_scripts]]\nurl_pattern = \"example\"\nscript = \"{}\"\n",
+            script_path.display()
+        ),
+    )
+    .unwrap();
+    stage_change(&dir, "# Test\nupdated\n");
+
+    let (args, stdout): (&[&str], &str) = if generate_for {
+        (
+            &["--generate-for", "HEAD"],
+            "feat: quiet integration test\n",
+        )
+    } else {
+        (
+            &["--quiet", "--dry-run"],
+            "[opencode] feat: quiet integration test\n",
+        )
+    };
+    git_sc!()
+        .args(args)
+        .args(["--provider", "opencode"])
+        .env("PATH", &path)
+        .env("HOME", dir.path())
+        .current_dir(dir.path())
+        .assert()
+        .success()
+        .stdout(stdout.to_string())
+        .stderr(
+            predicate::str::contains("prefix_script")
+                .and(predicate::str::contains("prefix.sh"))
+                .and(predicate::str::contains(reason)),
+        );
+}
+
+// ============================================================
+// UTF-8 以外の文字コードを指定した Git 設定
+// ============================================================
+
+/// コミットオブジェクトをヘッダーと本文に分けて、変換されていないバイト列で返す
+#[cfg(unix)]
+fn raw_commit(dir: &TempDir, rev: &str) -> (String, Vec<u8>) {
+    let output = std::process::Command::new("git")
+        .args(["cat-file", "commit", rev])
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let split = output
+        .stdout
+        .windows(2)
+        .position(|pair| pair == b"\n\n")
+        .unwrap();
+    (
+        String::from_utf8(output.stdout[..split].to_vec()).unwrap(),
+        output.stdout[split + 2..].to_vec(),
+    )
+}
+
+/// `i18n.commitEncoding` が UTF-8 以外でも、生成したメッセージを UTF-8 として記録する。
+///
+/// git は渡されたメッセージを変換せず、設定の文字コードで書かれたものとして `encoding`
+/// ヘッダーを付ける。git-sc が渡すのは常に UTF-8 なので、設定のまま記録すると、
+/// どのツールで見ても文字化けするコミットが履歴に残る。
+#[test]
+#[cfg(unix)]
+fn test_generated_messages_are_recorded_as_utf8_under_legacy_commit_encoding() {
+    let dir = setup_git_repo_with_commit();
+    let base = head_hash(&dir);
+    let path = setup_fake_opencode_path(&dir);
+    std::fs::write(
+        dir.path().join("fake-bin/opencode"),
+        "#!/bin/sh\necho 'fix: 文字化けを修正'\n",
+    )
+    .unwrap();
+    let git = |args: &[&str]| {
+        let output = std::process::Command::new("git")
+            .args(args)
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "git {args:?}: {output:?}");
+    };
+    git(&["config", "i18n.commitEncoding", "cp932"]);
+
+    let run = |args: &[&str]| {
+        git_sc!()
+            .args(args)
+            .args(["--yes", "--quiet", "--provider", "opencode"])
+            .env("PATH", &path)
+            .env("HOME", dir.path())
+            .current_dir(dir.path())
+            .assert()
+            .success();
+    };
+    let assert_utf8 = |rev: &str, mode: &str| {
+        let (header, message) = raw_commit(&dir, rev);
+        assert!(!header.contains("\nencoding "), "{mode}: {header}");
+        assert_eq!(
+            String::from_utf8(message).unwrap(),
+            "fix: 文字化けを修正\n",
+            "{mode}"
+        );
+    };
+
+    stage_change(&dir, "second\n");
+    run(&[]);
+    assert_utf8("HEAD", "commit");
+    run(&["--amend"]);
+    assert_utf8("HEAD", "amend");
+
+    // 手前を reword しても、後ろに続くコミットの文は変えない。cp932 に無い文字を含む
+    // UTF-8 のコミットも、cp932 で書かれたコミット(件名は「日本」)も対象になる。
+    let message_file = dir.path().join("message.txt");
+    let neighbors: [(&str, &[u8], &str); 2] = [
+        ("UTF-8", "fix: ✨ 修正\n".as_bytes(), "fix: ✨ 修正"),
+        ("cp932", b"fix: \x93\xfa\x96\x7b\n", "fix: 日本"),
+    ];
+    for (encoding, message, _) in neighbors {
+        std::fs::write(&message_file, message).unwrap();
+        std::fs::write(dir.path().join("README.md"), encoding).unwrap();
+        git(&[
+            "-c",
+            &format!("i18n.commitEncoding={encoding}"),
+            "commit",
+            "--quiet",
+            "-a",
+            "-F",
+            message_file.to_str().unwrap(),
+        ]);
+    }
+    run(&["--reword", "HEAD~2"]);
+    assert_utf8("HEAD~2", "reword HEAD~2");
+    for (rev, (_, _, expected)) in ["HEAD~1", "HEAD"].into_iter().zip(neighbors) {
+        let log = std::process::Command::new("git")
+            .args(["log", "-1", "--encoding=UTF-8", "--format=%s", rev])
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&log.stdout).trim(), expected);
+    }
+
+    run(&["--reword", "HEAD"]);
+    assert_utf8("HEAD", "reword HEAD");
+    run(&["--squash", &base]);
+    assert_utf8("HEAD", "squash");
+}
+
+/// `i18n.logOutputEncoding` が UTF-8 以外でも、履歴の件名を UTF-8 で読む。
+///
+/// git は件名を設定の文字コードへ変換して出力するため、固定しないと、書式の手本として
+/// AI へ渡す履歴が文字化けする。
+#[test]
+#[cfg(unix)]
+fn test_commit_subjects_are_read_as_utf8_under_legacy_log_encoding() {
+    let dir = setup_git_repo_with_commit();
+    let path = setup_fake_opencode_path(&dir);
+    commit_change(&dir, "second\n", "fix: 日本語の件名");
+    commit_change(&dir, "third\n", "feat: 書き換える件名");
+    let config = std::process::Command::new("git")
+        .args(["config", "i18n.logOutputEncoding", "cp932"])
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert!(config.status.success());
+
+    // reword は、対象の件名と、それより前の履歴の両方を表示する
+    git_sc!()
+        .args(["--reword", "HEAD", "--dry-run", "--provider", "opencode"])
+        .env("PATH", &path)
+        .env("HOME", dir.path())
+        .current_dir(dir.path())
+        .assert()
+        .success()
+        .stdout(
+            predicate::str::contains("  feat: 書き換える件名")
+                .and(predicate::str::contains("  fix: 日本語の件名")),
+        );
+}
+
+// ============================================================
+// 読めない設定ファイルと、使えない設定値
+// ============================================================
+
+/// 設定ファイルがあるのに読めないときは、既定の設定で動き続けずに止まる。
+///
+/// リンク切れを「設定なし」とみなすと、使うプロバイダーを設定で限定していても、
+/// 既定のチェーンの先頭にある別の AI へ差分が渡る。
+#[rstest::rstest]
+#[case::global(true)]
+#[case::project(false)]
+#[cfg(unix)]
+fn test_dangling_config_link_is_an_error_instead_of_defaults(#[case] global: bool) {
+    let home = TempDir::new().unwrap();
+    let dir = setup_git_repo_with_commit();
+    let path = setup_fake_opencode_path(&dir);
+    let config_dir = home.path().join(".config/git-sc");
+    std::fs::create_dir_all(&config_dir).unwrap();
+    let config_path = if global {
+        config_dir.join("config.toml")
+    } else {
+        dir.path().join(".git-sc")
+    };
+    std::os::unix::fs::symlink(home.path().join("missing"), config_path).unwrap();
+    stage_change(&dir, "# Test\nupdated\n");
+
+    git_sc!()
+        .args(["--quiet", "--dry-run"])
+        .env("PATH", path)
+        .env("HOME", home.path())
+        .current_dir(dir.path())
+        .assert()
+        .failure()
+        .stdout("")
+        .stderr(predicate::str::contains("設定エラー"));
+}
+
+/// 知らないプロバイダー名は、使える名前を添えて警告する。
+///
+/// 黙って外すと、`openai-api` を `openai` と書き間違えただけで既定のチェーンに戻り、
+/// 意図していない AI へ差分が渡っても気付けない。
+#[rstest::rstest]
+#[case::one_of_the_steps(r#"providers = ["openai", "opencode"]"#, false)]
+#[case::no_usable_step(r#"providers = ["openai"]"#, true)]
+#[cfg(unix)]
+fn test_unknown_provider_name_is_reported(#[case] config: &str, #[case] falls_back: bool) {
+    let dir = setup_git_repo_with_commit();
+    let path = setup_fake_opencode_path(&dir);
+    std::fs::write(dir.path().join(".git-sc"), config).unwrap();
+    stage_change(&dir, "# Test\nupdated\n");
+
+    git_sc!()
+        .args(["--quiet", "--dry-run"])
+        .env("PATH", path)
+        .env("HOME", dir.path())
+        .current_dir(dir.path())
+        .assert()
+        .success()
+        .stdout("[opencode] feat: quiet integration test\n")
+        .stderr(
+            predicate::str::contains("'openai'")
+                .and(predicate::str::contains("openai-api"))
+                .and(predicate::function(move |stderr: &str| {
+                    stderr.contains("既定のチェーン") == falls_back
+                })),
+        );
+}
+
+/// 空の `--language` は未指定として扱い、設定の言語を使う。
+#[test]
+#[cfg(unix)]
+fn test_blank_language_option_uses_the_configured_language() {
+    let dir = setup_git_repo_with_commit();
+    let path = setup_fake_opencode_path(&dir);
+    std::fs::write(dir.path().join(".git-sc"), "language = \"French\"\n").unwrap();
+    stage_change(&dir, "# Test\nupdated\n");
+
+    git_sc!()
+        .args(["--dry-run", "--debug", "--provider", "opencode", "-l", ""])
+        .env("PATH", path)
+        .env("HOME", dir.path())
+        .current_dir(dir.path())
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("in French"));
+}
+
+/// 相対パスの `[dev_log] dir` は設定ファイルの場所を基準にし、リポジトリにログを作らない。
+#[test]
+#[cfg(unix)]
+fn test_relative_dev_log_dir_does_not_write_into_the_repository() {
+    let home = TempDir::new().unwrap();
+    let config_dir = enable_dev_log_with_opencode(home.path());
+    let config_path = config_dir.join("config.toml");
+    let mut config = std::fs::read_to_string(&config_path).unwrap();
+    config.push_str("dir = \"generation-logs\"\n");
+    std::fs::write(&config_path, config).unwrap();
+    let dir = setup_git_repo_with_commit();
+    let path = setup_fake_opencode_path(&dir);
+    stage_change(&dir, "# Test\nupdated\n");
+
+    git_sc!()
+        .args(["--quiet", "--dry-run"])
+        .env("PATH", path)
+        .env("HOME", home.path())
+        .current_dir(dir.path())
+        .assert()
+        .success();
+
+    assert!(!dir.path().join("generation-logs").exists());
+    assert!(config_dir.join("generation-logs").is_dir());
+}
+
+/// `--debug` は、種別が無くて引き直すときに送る別のプロンプトも表示する。
+#[test]
+#[cfg(unix)]
+fn test_debug_shows_the_prompt_used_for_the_prefix_retry() {
+    let dir = setup_git_repo_with_commit();
+    let path = setup_fake_opencode_path(&dir);
+    std::fs::write(
+        dir.path().join(".git-sc"),
+        "prefix_type = \"conventional\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("fake-bin/opencode"),
+        "#!/bin/sh\necho '種別の無い件名'\n",
+    )
+    .unwrap();
+    stage_change(&dir, "# Test\nupdated\n");
+
+    git_sc!()
+        .args(["--dry-run", "--debug", "--provider", "opencode"])
+        .env("PATH", path)
+        .env("HOME", dir.path())
+        .current_dir(dir.path())
+        .assert()
+        .failure()
+        .stdout(predicate::str::contains("missing a valid English type").count(1));
+}
+
+// ============================================================
+// 入れ子の起動、prefix スクリプトの出力、squash できない状態
+// ============================================================
+
+/// AI CLI の内側から起動されたときは、何もせずに正常終了する。
+///
+/// 生成に使う AI CLI は自分の stop hook を動かす。そこに git-sc が登録されていると、
+/// 生成結果を待たずにその場でコミットされる。
+#[rstest::rstest]
+#[case("1", true)]
+// 空の値は、設定していないのと同じに扱う
+#[case("", false)]
+#[cfg(unix)]
+fn test_nested_invocation_does_nothing(#[case] value: &str, #[case] nested: bool) {
+    let dir = setup_git_repo_with_commit();
+    let path = setup_fake_opencode_path(&dir);
+    stage_change(&dir, "# Test\nupdated\n");
+    let before = head_hash(&dir);
+
+    let result = git_sc!()
+        .args(["--quiet", "--yes", "--provider", "opencode"])
+        .env("GIT_SC_NESTED", value)
+        .env("PATH", path)
+        .env("HOME", dir.path())
+        .current_dir(dir.path())
+        .assert()
+        .success()
+        .stderr("");
+    if nested {
+        result.stdout("");
+    }
+    assert_eq!(head_hash(&dir) == before, nested);
+}
+
+/// prefix スクリプトの出力と終了コードで、件名の先頭が決まる。
+#[rstest::rstest]
+#[case::prefix(
+    "printf 'JIRA-1 '",
+    "JIRA-1 quiet integration test",
+    "Applied prefix: JIRA-1"
+)]
+#[case::empty("exit 0", "quiet integration test", "No prefix applied")]
+#[case::declined("exit 1", "feat: quiet integration test", "Using AI-generated format")]
+#[case::prefix_type(
+    "echo conventional",
+    "feat: quiet integration test",
+    "interpreted as prefix_type: conventional"
+)]
+#[cfg(unix)]
+fn test_prefix_script_output_decides_the_subject(
+    #[case] command: &str,
+    #[case] subject: &str,
+    #[case] notice: &str,
+) {
+    let dir = setup_git_repo_with_commit();
+    let path = setup_fake_opencode_path(&dir);
+    for args in [
+        &["remote", "add", "origin", "https://example.com/demo.git"][..],
+        &["switch", "-q", "-c", "feature/JIRA-1"],
+    ] {
+        let output = std::process::Command::new("git")
+            .args(args)
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+    }
+    let script_path = dir.path().join("prefix.sh");
+    std::fs::write(
+        &script_path,
+        format!("#!/bin/sh\nprintf '%s\\n' \"$@\" > args.txt\n{command}\n"),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(
+        dir.path().join(".git-sc"),
+        "[[prefix_scripts]]\nurl_pattern = \"example\"\nscript = \"./prefix.sh\"\n",
+    )
+    .unwrap();
+    stage_change(&dir, "# Test\nupdated\n");
+
+    git_sc!()
+        .args(["--yes", "--provider", "opencode"])
+        .env("PATH", path)
+        .env("HOME", dir.path())
+        .current_dir(dir.path())
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(notice));
+
+    assert_eq!(
+        raw_commit(&dir, "HEAD").1,
+        format!("{subject}\n").as_bytes()
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("args.txt")).unwrap(),
+        "https://example.com/demo.git\nfeature/JIRA-1\n"
+    );
+}
+
+/// squash できない状態では、生成も履歴の書き換えもせずに理由を示して止まる。
+#[rstest::rstest]
+#[case::missing_base("no-such-branch", &[], "Base branch 'no-such-branch' does not exist")]
+#[case::no_commits("base", &[], "squash対象のコミットがありません")]
+#[case::no_difference("base", &["# Changed", "# Test"], "変更が見つかりません")]
+#[cfg(unix)]
+fn test_squash_stops_when_there_is_nothing_to_squash(
+    #[case] base: &str,
+    #[case] contents: &[&str],
+    #[case] reason: &str,
+) {
+    let dir = setup_git_repo_with_commit();
+    let path = setup_fake_opencode_path(&dir);
+    for args in [&["branch", "base"][..], &["switch", "-q", "-c", "feature"]] {
+        let output = std::process::Command::new("git")
+            .args(args)
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+    }
+    for text in contents {
+        commit_change(&dir, text, "work in progress");
+    }
+    std::fs::write(
+        dir.path().join("fake-bin/opencode"),
+        "#!/bin/sh\ntouch called.txt\necho 'feat: squashed'\n",
+    )
+    .unwrap();
+    let before = head_hash(&dir);
+
+    git_sc!()
+        .args(["--quiet", "--yes", "--provider", "opencode"])
+        .args(["--squash", base])
+        .env("PATH", path)
+        .env("HOME", dir.path())
+        .current_dir(dir.path())
+        .assert()
+        .failure()
+        .stdout("")
+        .stderr(predicate::str::contains(reason));
+
+    assert_eq!(head_hash(&dir), before);
+    assert!(!dir.path().join("called.txt").exists());
+}
+
+/// squash の生成中に別の端末がステージした変更を、squash のコミットへ巻き込まない。
+#[test]
+#[cfg(unix)]
+fn test_squash_aborts_when_changes_are_staged_during_generation() {
+    let dir = setup_git_repo_with_commit();
+    for args in [&["branch", "base"][..], &["switch", "-q", "-c", "feature"]] {
+        let output = std::process::Command::new("git")
+            .args(args)
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+    }
+    commit_change(&dir, "# Test\nfeature\n", "work in progress");
+    std::fs::write(dir.path().join("sneaked.txt"), "sneaked\n").unwrap();
+    let path = setup_fake_opencode_that_stages_file(&dir, "sneaked.txt");
+    let before = head_hash(&dir);
+
+    git_sc!()
+        .args(["--quiet", "--yes", "--provider", "opencode"])
+        .args(["--squash", "base"])
+        .env("PATH", path)
+        .env("HOME", dir.path())
+        .current_dir(dir.path())
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("staged 変更が追加されました"));
+
+    assert_eq!(head_hash(&dir), before);
+    let staged = std::process::Command::new("git")
+        .args(["diff", "--cached", "--name-only"])
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert_eq!(staged.stdout, b"sneaked.txt\n");
 }

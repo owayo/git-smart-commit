@@ -14,7 +14,7 @@ git-sc を [claw-hooks](https://github.com/owayo/claw-hooks) と併用すると�
 git-sc -a -y -q
 ```
 
-この環境変数がセットされていると、プロンプトに `<agent-context>` ブロックが加わり、開発者の意図を優先するよう AI に指示します。これは通常のコミット生成に加えて、`--amend`、`--reword`、`--squash`、`--generate-for` でも適用されます。
+この環境変数がセットされていると、その内容を `<agent-context>` ブロックとしてプロンプトに加えます。AI には、差分に現れている変更の理由と言い回しにだけ使い、実装済みの根拠にはしないよう指示します。これは通常のコミット生成に加えて、`--amend`、`--reword`、`--squash`、`--generate-for` でも適用されます。
 
 ## VS Code 拡張機能
 

@@ -7,6 +7,7 @@
 use std::time::Duration;
 
 use crate::error::AppError;
+use crate::git::CHANGE_OVERVIEW_HEADER;
 
 use super::prompt::{
     CHANGE_EVIDENCE_RULES, CONVENTIONAL_TYPE_DESCRIPTIONS, CleanedResponse, PromptInput,
@@ -222,8 +223,14 @@ impl AiService {
             header_section.push_str(&format!("... ({} more changed files)\n", omitted));
         }
 
+        // 上限を超えた差分には全ファイルの一覧が付いている。一覧は上で組み直しているので、
+        // 本文の抜粋だけを採る(頭から採ると同じ一覧が 2 回並び、変更内容が押し出される)
+        let changes = match diff.strip_prefix(CHANGE_OVERVIEW_HEADER) {
+            Some(rest) => rest.splitn(3, "\n\n").nth(2).unwrap_or_default(),
+            None => diff,
+        };
         let body_budget = target_chars.saturating_sub(header_section.chars().count());
-        let body = Self::take_chars_to_line_boundary(diff, body_budget);
+        let body = Self::take_chars_to_line_boundary(changes, body_budget);
 
         if header_section.is_empty() {
             format!("{}\n\n{}", body, NOTICE)
@@ -597,6 +604,36 @@ mod tests {
         assert!(
             compacted.contains("@@ -1,3 +1,4 @@"),
             "一覧に食われて diff 本文が残っていない:\n{compacted}"
+        );
+    }
+
+    /// 全ファイルの一覧が付いた差分では、一覧を 2 回並べないこと
+    ///
+    /// 1 万字を超えた差分の先頭には一覧が付いている。一覧を組み直したうえで差分を頭から
+    /// 採ると同じ行がもう一度入り、肝心の変更内容が押し出される。
+    #[test]
+    fn test_compact_diff_does_not_repeat_the_complete_overview() {
+        let large_file = format!(
+            "diff --git a/generated.txt b/generated.txt\n\
+             --- a/generated.txt\n\
+             +++ b/generated.txt\n\
+             @@ -0,0 +1,2000 @@\n{}",
+            "+line\n".repeat(2000)
+        );
+        let diff = crate::git::GitService::truncate_diff(&(sample_diff(30) + &large_file));
+        assert!(diff.starts_with(CHANGE_OVERVIEW_HEADER));
+        let compacted = AiService::compact_diff_for_apple(&diff, 2200);
+
+        assert_eq!(
+            compacted
+                .matches("[File] src/module_0.rs | +1 -1\n")
+                .count(),
+            1,
+            "一覧が重複している:\n{compacted}"
+        );
+        assert!(
+            compacted.contains("+    let new_value_0 = compute(&input)?;"),
+            "変更内容が残っていない:\n{compacted}"
         );
     }
 

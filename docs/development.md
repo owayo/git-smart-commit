@@ -30,4 +30,4 @@ make ci      # Run the same checks as CI (no changes)
 Run `make` to list every target. Releases are published from GitHub Actions (**Actions → Release → Run workflow**).
 <!-- standard:dev:end -->
 
-On macOS, `make build`, `make release`, `make install`, and `make lint` compile the Apple Intelligence provider, which builds Swift code through [fm-rs](https://github.com/blacktop/fm-rs) and needs Xcode with the macOS 26 SDK or later. `make lint` runs clippy both without and with that feature, because the Linux CI and the released binaries build without it.
+On macOS, `make build`, `make release`, `make install`, and `make lint` (which `make check` and `make ci` also run) compile the Apple Intelligence provider, which builds Swift code through [fm-rs](https://github.com/blacktop/fm-rs) and needs Xcode with the macOS 26 SDK or later. `make lint` runs clippy both without and with that feature, because the Linux CI and the released binaries build without it.

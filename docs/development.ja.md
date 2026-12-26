@@ -30,4 +30,4 @@ make ci      # CI と同じ検査 (書き換えない)
 `make` でターゲットの一覧を表示します。リリースは GitHub Actions で行います (**Actions → Release → Run workflow**)。
 <!-- standard:dev:end -->
 
-macOS の `make build`・`make release`・`make install`・`make lint` は、Apple Intelligence プロバイダーもビルドします。このプロバイダーは [fm-rs](https://github.com/blacktop/fm-rs) 経由で Swift のコードをビルドするので、macOS 26 SDK 以降を含む Xcode が必要です。Linux の CI と配布するバイナリはこの機能なしでビルドするため、`make lint` は機能なしと機能ありの両方で clippy を通します。
+macOS の `make build`・`make release`・`make install`・`make lint` は、Apple Intelligence プロバイダーもビルドします。`make check` と `make ci` も、中で `make lint` を実行するので同じです。このプロバイダーは [fm-rs](https://github.com/blacktop/fm-rs) 経由で Swift のコードをビルドするので、macOS 26 SDK 以降を含む Xcode が必要です。Linux の CI と配布するバイナリはこの機能なしでビルドするため、`make lint` は機能なしと機能ありの両方で clippy を通します。

@@ -118,9 +118,11 @@ make install
 `make install` installs to `/usr/local/bin`. Set `INSTALL_PATH` to change it (for example `make install INSTALL_PATH="$HOME/.local/bin"`).
 <!-- standard:install:end -->
 
+The archive names and `SHA256SUMS-<version>.txt` above apply to releases after v26.12.105. Up to that version, the names carry no version (`git-sc-<target>.tar.gz` or `.zip`, and `SHA256SUMS`), and there are no musl builds.
+
 After installing with winget, open a new terminal: the portable package updates your `PATH`, and already-running shells do not pick up the change.
 
-Apple Intelligence is not included in the Homebrew, winget, Cargo, or GitHub Releases builds. On macOS, installing from source enables it: `make install` builds with the `apple-ai` feature, uses Cargo to select the executable from the configured build directory, and atomically replaces the installed binary (this avoids stale per-inode code-signature validation after reinstalling over an existing command).
+Apple Intelligence is not included in the Homebrew, winget, Cargo, or GitHub Releases builds. On macOS, installing from source enables it and needs Xcode with the macOS 26 SDK or later. `make install` builds with the `apple-ai` feature, uses Cargo to select the executable from the configured build directory, and atomically replaces the installed binary (this avoids stale per-inode code-signature validation after reinstalling over an existing command).
 
 ## Quickstart
 
@@ -171,14 +173,16 @@ git-sc -g abc1234 -b        # With detailed body
 When you run it from a script or a hook:
 
 - `--yes` is required for unattended runs. When stdin is closed (a script or hook), the confirmation prompt aborts with an error instead of taking the `[Y/n]` default.
+- Outside a Git repository, git-sc exits silently with status 0. If Git cannot open a repository because of ownership or damaged metadata, git-sc reports the problem and stops. A damaged `.git/HEAD` in a nested repository also stops git-sc before it stages changes in the parent.
 - `--quiet` suppresses progress output but keeps errors. Combined with `--generate-for`, stdout carries only the generated message, so it is safe to pipe.
 - `--debug` shows the AI prompt and provider command. Provider `env` keys are shown, but their values are hidden because they may contain credentials. The prompt can still contain the staged diff.
 - All debug output, including provider diagnostics, goes to stdout; with `--generate-for`, it goes to stderr. `--quiet` does not change that destination.
 - A normal commit stops if `HEAD` changes while the message is generated or confirmed. This includes an initial commit created in another terminal.
 - `--amend`, `--squash`, and `--reword` stop if `HEAD` moves during generation or confirmation. `--reword` also stops if a rebase is in progress in the current worktree or its state cannot be checked. In a shallow clone, `--amend` and `--reword` refuse to rewrite the boundary commit so its parent is preserved.
 - `--reword` resolves relative refs and tags before generation, so a tag moving during generation cannot redirect the rewrite. Both `--amend` and `--reword` detect the format from the five commits before their target, skipping empty subjects.
-- `--reword` preserves other branch tips, including when `rebase.updateRefs = true` is configured. Other commits' messages remain byte-for-byte unchanged, regardless of `commit.cleanup`.
+- `--reword` preserves other branch tips even with `rebase.updateRefs = true`. It keeps other commit messages regardless of `commit.cleanup`. Replaying newer commits may change their encoding. If neither the configured encoding nor UTF-8 can preserve the text, git-sc stops before rewriting history.
 - Generated messages keep lines beginning with `#`, including ticket prefixes such as `#123`, even when `commit.cleanup = strip` is configured.
+- Generated messages normally use UTF-8. If both `i18n.commitEncoding` and your Git user name use a legacy encoding such as CP932, git-sc keeps that encoding for ASCII messages. For other messages, it stops and explains how to update your settings.
 
 Whitespace and indentation changes are included in the prompt, including commits containing only whitespace changes. `.git-sc-ignore` still removes matching file contents; unreadable ignore files, including broken symlinks, stop the run.
 
@@ -214,8 +218,8 @@ grok = ""                       # Let the Grok CLI choose the model
 - Existing configuration files stay unchanged. When a CLI reports that a model is unavailable, git-sc tries the bundled model and then the CLI default, skipping duplicate choices.
 - With `prefix_type = "conventional"`, git-sc keeps the type in English (for example, `fix:` or `feat(scope):`) and generates the description and body in the requested language.
 - With `conventional` selected, `openai-api` and `claude-api` return the type, scope, breaking change flag, and description as separate JSON fields in one request. git-sc assembles the subject and, with `--body`, formats the list of changes from the same response. If the model rejects structured output or returns invalid data, git-sc tries the next provider.
-- Invalid configuration produces a warning with the file path and error location, without quoting settings or parser messages that could contain credentials. Invalid global settings fall back to defaults; invalid project settings fall back to global settings.
-- A project `.git-sc` can name executables for git-sc to run (`providers[].command`, `prefix_scripts[].script`, `ai_usage.command`). Review it before running git-sc in a repository you do not trust.
+- A syntax error or a wrong value type makes git-sc ignore that whole file. The warning shows the path and error location, but not settings or parser messages, which could contain credentials. Without the global file, defaults apply; without the project file, global settings apply. A configuration file that exists but cannot be read (a broken symlink, no permission) stops the run with an error.
+- A project `.git-sc` can make git-sc run code. It can name executables (`providers[].command`, `prefix_scripts[].script`, `ai_usage.command`) and set environment variables such as `PATH` for the AI CLIs (`providers[].env`). Review it before running git-sc in a repository you do not trust.
 - Files matching `.git-sc-ignore` patterns (gitignore syntax, at the repository root) send only their paths to the AI; their contents are omitted. Messages can be generated even when every changed file matches.
 
 Every option, and the details of the fallback chain, prefixes, the `ai-usage` quota gate, and the developer generation log, are in [docs/configuration.md](docs/configuration.md). What git-sc sends to the AI, and how it protects that data, is in [docs/diff-processing.md](docs/diff-processing.md).
